@@ -6,7 +6,7 @@ For now we focus on biomarker-centric documents.
 """
 
 from typing import List, Dict, Any
-from .queries import get_biomarker_summaries
+from .queries import get_biomarker_summaries, get_sources_for_biomarker
 
 
 def _slugify(text: str) -> str:
@@ -40,11 +40,30 @@ def make_biomarker_documents() -> List[Dict[str, Any]]:
         drugs = s["drugs"] or []
         evidence_statements = s["evidence_statements"] or []
 
+        # Optional: fetch source/publication info for this biomarker
+        source_info = get_sources_for_biomarker(biomarker)
+        sources = []
+        if source_info and source_info.get("sources"):
+            sources = source_info["sources"]
+
+        num_sources = len(sources)
+        # Take up to 3 key sources by title (or source_id as fallback)
+        top_sources = sources[:3]
+        top_sources_titles = [
+            (src.get("title") or src.get("source_id") or "(untitled source)")
+            for src in top_sources
+        ]
+        top_sources_citations = [
+            src.get("citation_id")
+            for src in top_sources
+            if src.get("citation_id")
+        ]
+
         slug = _slugify(biomarker)
         doc_id = f"biomarker:{slug}"
 
         # Build a simple text block; this is what you would embed later.
-        lines = []
+        lines: List[str] = []
         lines.append(f"Biomarker: {biomarker}")
         if biomarker_type:
             lines.append(f"Type: {biomarker_type}")
@@ -57,15 +76,27 @@ def make_biomarker_documents() -> List[Dict[str, Any]]:
             for i, ev in enumerate(evidence_statements, start=1):
                 lines.append(f"  ({i}) {ev}")
 
+        if top_sources_titles:
+            lines.append("Key sources (publications):")
+            for title in top_sources_titles:
+                lines.append(f"  - {title}")
+
         text = "\n".join(lines)
 
-        metadata = {
+        metadata: Dict[str, Any] = {
             "entity": "biomarker",
             "biomarker": biomarker,
             "biomarker_type": biomarker_type,
             "cancer_types": cancer_types,
             "drugs": drugs,
             "num_evidence": len(evidence_statements),
+
+            # New: basic source/publication info
+            "num_sources": num_sources,
+            "source_titles": top_sources_titles,
+            "source_citation_ids": top_sources_citations,
+
+            # Existing origin flag kept as-is
             "source": "neo4j-local",
         }
 
