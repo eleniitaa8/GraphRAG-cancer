@@ -3,18 +3,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 from typing import Any, Dict, List, Tuple, Optional
 
 import numpy as np
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 
 from .graph_context import (
     build_graph_context_for_biomarkers,
     format_graph_context,
 )
-from .rag import generate_answer as rag_generate_answer
 
 # Load .env so GEMINI_API_KEY is available for google-genai (for embeddings)
 load_dotenv()
@@ -134,6 +135,70 @@ def _search_top_k(
         results.append((docs[int(idx)], float(sims[int(idx)])))
     return results
 
+
+def _extract_text_from_response(response: Any) -> Optional[str]:
+    """
+    Try to extract a textual answer from a google-genai GenerateContentResponse.
+
+    Strategy:
+    1) Use response.text if present.
+    2) Fall back to candidates[].content.parts[].text.
+    3) As a last resort, try response.to_dict() and search for 'text'-like fields.
+    """
+    # 1) Direct response.text
+    text = getattr(response, "text", None)
+    if isinstance(text, str) and text.strip():
+        return text
+
+    # 2) Look into candidates[].content.parts[].text
+    fragments: list[str] = []
+    candidates = getattr(response, "candidates", None)
+    if candidates:
+        for cand in candidates:
+            content = getattr(cand, "content", None)
+            if content is None:
+                continue
+            parts = getattr(content, "parts", None) or []
+            for part in parts:
+                part_text = getattr(part, "text", None)
+                if isinstance(part_text, str) and part_text.strip():
+                    fragments.append(part_text)
+
+    if fragments:
+        return "\n".join(fragments)
+
+    # 3) Last-resort: use to_dict() and search for any 'text' key
+    if hasattr(response, "to_dict"):
+        try:
+            data = response.to_dict()
+        except Exception:
+            data = None
+        if data:
+            from collections.abc import Mapping
+
+            def _find_text(obj) -> Optional[str]:
+                if isinstance(obj, Mapping):
+                    # Prefer 'text' key
+                    t = obj.get("text")
+                    if isinstance(t, str) and t.strip():
+                        return t
+                    # Recurse into values
+                    for v in obj.values():
+                        r = _find_text(v)
+                        if r:
+                            return r
+                elif isinstance(obj, list):
+                    for v in obj:
+                        r = _find_text(v)
+                        if r:
+                            return r
+                return None
+
+            t = _find_text(data)
+            if isinstance(t, str) and t.strip():
+                return t
+
+    return None
 
 # ---------- Small text parsers ---------- #
 
@@ -298,6 +363,128 @@ def _extract_biomarker_names(
 
     return result
 
+def run_graph_rag(
+    question: str,
+    embeddings_path: str,
+    top_k: int = 4,
+    temperature: float = 0.0,
+    model: str = "gemini-2.5-flash",
+    embedding_model: str = "gemini-embedding-001",
+    max_output_tokens: int = 10000,
+) -> Tuple[str, Optional[Any], str]:
+    """
+    Core GraphRAG pipeline used by both the CLI and the orchestrator.
+
+    Steps:
+        1) Load biomarker embeddings.
+        2) Semantic search to get top_k docs.
+        3) Extract biomarker names and build graph context from Neo4j.
+        4) Format document + graph context into a single block.
+        5) Call Gemini with that context and the user question.
+
+    Returns:
+        answer_text: final answer string (may contain a warning if no docs).
+        response: raw Gemini GenerateContentResponse (or None if no LLM call).
+        context_block: combined documents + graph context text.
+    """
+    # 1) Load embeddings and docs
+    docs, matrix = _load_embeddings(embeddings_path)
+
+    # 2) Create a Gemini client for embeddings and run semantic search
+    embed_client = _get_gemini_client()
+    try:
+        ranked_docs = _search_top_k(
+            client=embed_client,
+            docs=docs,
+            doc_matrix=matrix,
+            query=question,
+            top_k=top_k,
+            embedding_model=embedding_model,
+        )
+    finally:
+        embed_client.close()
+
+    if not ranked_docs:
+        # Mirror previous CLI behaviour: no LLM call, just a message.
+        msg = "No documents retrieved from embeddings search."
+        return msg, None, ""
+
+    # 3) Extract biomarker names from metadata or text
+    biomarker_names = _extract_biomarker_names(ranked_docs)
+    if not biomarker_names:
+        # We can still proceed with only DOCUMENT CONTEXT if we want.
+        graph_context_list: List[Dict[str, Any]] = []
+    else:
+        # 4) Fetch graph context from Neo4j
+        graph_context_list = build_graph_context_for_biomarkers(biomarker_names)
+
+    # 5) Format contexts to text
+    docs_context_text = _format_docs_context(ranked_docs)
+    graph_context_text = format_graph_context(graph_context_list)
+
+    # Optional: sanitize graph context (you had this commented out)
+    # graph_context_text = _strip_sources_sections(graph_context_text)
+
+    # Safety truncation to avoid very long prompts
+    MAX_SECTION_CHARS = 12000
+    if len(docs_context_text) > MAX_SECTION_CHARS:
+        docs_context_text = docs_context_text[:MAX_SECTION_CHARS] + "\n...[truncated]"
+    if len(graph_context_text) > MAX_SECTION_CHARS:
+        graph_context_text = graph_context_text[:MAX_SECTION_CHARS] + "\n...[truncated]"
+
+    context_block = docs_context_text + "\n\n" + graph_context_text
+
+    # 6) Call Gemini text model directly
+    if not os.getenv("GEMINI_API_KEY"):
+        raise RuntimeError("GEMINI_API_KEY is not set in the environment/.env")
+
+    llm_client = genai.Client()
+    try:
+        # Prompt: very close in spirit to your RAG one, but tailored to GraphRAG
+        prompt = f"""
+You are an oncology research assistant.
+
+You have access to biomarker-centric documents (from CIViC) and a Neo4j graph
+with genes, variants, cancer types, drugs, and evidence items.
+
+Use ONLY the information in the context below to answer the user's question.
+If the context is not sufficient, say that explicitly.
+
+Do NOT give patient-specific treatment recommendations.
+Frame everything as a summary of evidence for research and educational purposes only.
+
+Context:
+{context_block}
+
+User question:
+{question}
+"""
+
+        config = types.GenerateContentConfig(
+            temperature=temperature,
+            max_output_tokens=max_output_tokens,
+            candidate_count=1,
+        )
+
+        response = llm_client.models.generate_content(
+            model=model,
+            contents=prompt,
+            config=config,
+        )
+
+        answer_text = _extract_text_from_response(response) or ""
+        answer_text = answer_text.strip()
+
+        if not answer_text:
+            answer_text = (
+                "[GraphRAG] Model returned no textual output for this question. "
+                "This may indicate a safety or content-filtering issue."
+            )
+
+        return answer_text, response, context_block
+
+    finally:
+        llm_client.close()
 
 # ---------- CLI wiring ---------- #
 
@@ -305,8 +492,7 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "GraphRAG v1: combine semantic search over biomarker docs "
-            "with graph context from Neo4j, then call the same Gemini "
-            "LLM pipeline as src.rag.py."
+            "with graph context from Neo4j, then call Gemini."
         )
     )
     parser.add_argument(
@@ -343,8 +529,10 @@ def _parse_args() -> argparse.Namespace:
         "--embedding-model",
         type=str,
         default="gemini-embedding-001",
-        help="Embedding model to use for the query (should match the one used "
-             "to build the embeddings file).",
+        help=(
+            "Embedding model to use for the query (should match the one used "
+            "to build the embeddings file)."
+        ),
     )
     parser.add_argument(
         "--show-context",
@@ -363,73 +551,24 @@ def _parse_args() -> argparse.Namespace:
 def main() -> None:
     args = _parse_args()
 
-    # 1) Load embeddings and docs
-    docs, matrix = _load_embeddings(args.embeddings)
+    answer_text, response, context_block = run_graph_rag(
+        question=args.question,
+        embeddings_path=args.embeddings,
+        top_k=args.top_k,
+        temperature=args.temperature,
+        model=args.model,
+        embedding_model=args.embedding_model,
+        max_output_tokens=args.max_output_tokens,
+    )
 
-    # 2) Create a Gemini client for embeddings
-    client = _get_gemini_client()
-    try:
-        # 3) Search top-k documents
-        ranked_docs = _search_top_k(
-            client=client,
-            docs=docs,
-            doc_matrix=matrix,
-            query=args.question,
-            top_k=args.top_k,
-            embedding_model=args.embedding_model,
-        )
-    finally:
-        client.close()
-
-    if not ranked_docs:
-        print("No documents retrieved from embeddings search.")
-        return
-
-    # 4) Extract biomarker names from metadata or text
-    biomarker_names = _extract_biomarker_names(ranked_docs)
-    if not biomarker_names:
-        print("Warning: no biomarker names found in retrieved docs.")
-        graph_context_list: List[Dict[str, Any]] = []
-    else:
-        # 5) Fetch graph context from Neo4j
-        graph_context_list = build_graph_context_for_biomarkers(biomarker_names)
-
-    # 6) Format contexts to text
-    docs_context_text = _format_docs_context(ranked_docs)
-    graph_context_text = format_graph_context(graph_context_list)
-
-    # 🔹 Sanitize graph context: remove 'Sources:' citation blocks
-    #graph_context_text = _strip_sources_sections(graph_context_text)
-
-    # Optional safety truncation to avoid very long prompts
-    MAX_SECTION_CHARS = 12000
-    if len(docs_context_text) > MAX_SECTION_CHARS:
-        docs_context_text = docs_context_text[:MAX_SECTION_CHARS] + "\n...[truncated]"
-    if len(graph_context_text) > MAX_SECTION_CHARS:
-        graph_context_text = graph_context_text[:MAX_SECTION_CHARS] + "\n...[truncated]"
-
-    # 7) Build a single context_block for the *existing* RAG LLM pipeline
-    #    We leverage the same generate_answer() function from src.rag.py.
-    context_block = docs_context_text + "\n\n" + graph_context_text
-
-    if args.show_context:
+    if args.show_context and context_block:
         print("====== COMBINED CONTEXT (DOCUMENTS + GRAPH) ======")
         print(context_block)
         print("==================================================")
         print("")
 
-    # 8) Call the *existing* Gemini pipeline from src.rag (known to work)
-    answer = rag_generate_answer(
-        question=args.question,
-        context_block=context_block,
-        model_name=args.model,
-        temperature=args.temperature,
-        max_output_tokens=args.max_output_tokens,
-        # top_p, top_k, seed: use defaults from rag.generate_answer
-    )
-
     print("====== ANSWER (GraphRAG v1) ======")
-    print((answer or "").strip())
+    print((answer_text or "").strip())
     print("")
     print(
         "NOTE: This answer is for research/educational purposes only and "
