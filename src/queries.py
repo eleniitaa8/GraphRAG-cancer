@@ -132,7 +132,104 @@ def get_biomarker_summaries() -> List[Dict[str, Any]]:
 
     return summaries
 
+def get_sources_for_biomarker(biomarker_name: str) -> Dict[str, Any] | None:
+    """
+    Return evidence + source info for a given biomarker name.
 
+    Structure:
+        {
+          "biomarker_name": str,
+          "evidence_ids": [str, ...],
+          "sources": [
+            {
+              "source_id": str | None,
+              "source_type": str | None,
+              "citation_id": str | None,
+              "title": str | None,
+            },
+            ...
+          ],
+        }
+    """
+    driver = get_driver()
+    with driver.session() as session:
+        result = session.run(
+            """
+            MATCH (b:Biomarker {name: $biomarker_name})
+            OPTIONAL MATCH (e:EvidenceItem)-[:ABOUT_BIOMARKER]->(b)
+            OPTIONAL MATCH (e)-[:HAS_SOURCE]->(s:Source)
+            WITH b,
+                 collect(DISTINCT e) AS evidence_items,
+                 collect(DISTINCT s) AS source_nodes
+            RETURN
+              b.name AS biomarker_name,
+              [ev IN evidence_items WHERE ev IS NOT NULL | ev.evidence_id] AS evidence_ids,
+              [sn IN source_nodes WHERE sn IS NOT NULL |
+                 {
+                   source_id:   sn.source_id,
+                   source_type: sn.source_type,
+                   citation_id: sn.citation_id,
+                   title:       sn.title
+                 }
+              ] AS sources
+            """,
+            biomarker_name=biomarker_name,
+        )
+        record = result.single()
+        if not record or record["biomarker_name"] is None:
+            return None
+
+        return {
+            "biomarker_name": record["biomarker_name"],
+            "evidence_ids": record["evidence_ids"] or [],
+            "sources": record["sources"] or [],
+        }
+
+
+def get_sources_for_drug(drug_name: str) -> Dict[str, Any] | None:
+    """
+    Return evidence + source info for a given drug name.
+
+    Structure:
+        {
+          "drug_name": str,
+          "evidence_ids": [str, ...],
+          "sources": [ {..same as above..}, ... ],
+        }
+    """
+    driver = get_driver()
+    with driver.session() as session:
+        result = session.run(
+            """
+            MATCH (d:Drug {name: $drug_name})
+            OPTIONAL MATCH (e:EvidenceItem)-[:INVOLVES_DRUG]->(d)
+            OPTIONAL MATCH (e)-[:HAS_SOURCE]->(s:Source)
+            WITH d,
+                 collect(DISTINCT e) AS evidence_items,
+                 collect(DISTINCT s) AS source_nodes
+            RETURN
+              d.name AS drug_name,
+              [ev IN evidence_items WHERE ev IS NOT NULL | ev.evidence_id] AS evidence_ids,
+              [sn IN source_nodes WHERE sn IS NOT NULL |
+                 {
+                   source_id:   sn.source_id,
+                   source_type: sn.source_type,
+                   citation_id: sn.citation_id,
+                   title:       sn.title
+                 }
+              ] AS sources
+            """,
+            drug_name=drug_name,
+        )
+        record = result.single()
+        if not record or record["drug_name"] is None:
+            return None
+
+        return {
+            "drug_name": record["drug_name"],
+            "evidence_ids": record["evidence_ids"] or [],
+            "sources": record["sources"] or [],
+        }
 
 # ---- Tiny CLI for quick testing -------------------------------------------------
 
@@ -193,6 +290,96 @@ def _print_biomarkers():
         for ev in s["evidence_statements"]:
             print(f"  - {ev}")
 
+def print_sources_for_biomarker(biomarker_name: str) -> None:
+    info = get_sources_for_biomarker(biomarker_name)
+    if info is None:
+        print(f"No biomarker found with name '{biomarker_name}'.")
+        return
+
+    print(f"Sources for biomarker: {info['biomarker_name']}")
+    print(f"  Evidence items: {', '.join(info['evidence_ids']) or 'none'}")
+    print()
+
+    sources = info["sources"]
+    if not sources:
+        print("  No sources linked to this biomarker.")
+        return
+
+    for idx, s in enumerate(sources, start=1):
+        label = s.get("title") or s.get("source_id") or "(untitled source)"
+        stype = s.get("source_type") or "unknown"
+        cit = s.get("citation_id")
+        print(f"{idx}. {label}")
+        print(f"     type: {stype}")
+        if cit:
+            print(f"     citation_id: {cit}")
+        sid = s.get("source_id")
+        if sid:
+            print(f"     source_id: {sid}")
+        print()
+
+
+def print_sources_for_drug(drug_name: str) -> None:
+    info = get_sources_for_drug(drug_name)
+    if info is None:
+        print(f"No drug found with name '{drug_name}'.")
+        return
+
+    print(f"Sources for drug: {info['drug_name']}")
+    print(f"  Evidence items: {', '.join(info['evidence_ids']) or 'none'}")
+    print()
+
+    sources = info["sources"]
+    if not sources:
+        print("  No sources linked to this drug.")
+        return
+
+    for idx, s in enumerate(sources, start=1):
+        label = s.get("title") or s.get("source_id") or "(untitled source)"
+        stype = s.get("source_type") or "unknown"
+        cit = s.get("citation_id")
+        print(f"{idx}. {label}")
+        print(f"     type: {stype}")
+        if cit:
+            print(f"     citation_id: {cit}")
+        sid = s.get("source_id")
+        if sid:
+            print(f"     source_id: {sid}")
+        print()
+
+
+def list_sources(limit: int = 50) -> None:
+    """
+    Simple listing of Source nodes for quick inspection.
+    """
+    driver = get_driver()
+    with driver.session() as session:
+        result = session.run(
+            """
+            MATCH (s:Source)
+            RETURN
+              s.source_id   AS source_id,
+              s.source_type AS source_type,
+              s.citation_id AS citation_id,
+              s.title       AS title
+            ORDER BY coalesce(s.citation_id, s.source_id) ASC
+            LIMIT $limit
+            """,
+            limit=limit,
+        )
+
+        print("Sources (up to", limit, "):")
+        for record in result:
+            source_id = record["source_id"]
+            source_type = record["source_type"] or "unknown"
+            citation_id = record["citation_id"]
+            title = record["title"] or "(no title)"
+
+            line = f"- {title}"
+            if citation_id:
+                line += f" [citation_id={citation_id}]"
+            line += f" (source_type={source_type}, source_id={source_id})"
+            print(line)
 
 if __name__ == "__main__":
     import argparse
@@ -202,6 +389,9 @@ if __name__ == "__main__":
     parser.add_argument("--list-cancers", action="store_true", help="List all cancer types.")
     parser.add_argument("--gene", type=str, help="Show drugs/evidence for a given gene symbol (e.g. EGFR)")
     parser.add_argument("--list-biomarkers", action="store_true", help="List biomarker summaries (cancers, drugs, evidence).")
+    parser.add_argument("--list-sources", action="store_true", help="List Source/Publication nodes currently in the graph.")
+    parser.add_argument("--biomarker-sources", help='Show sources/publications for a biomarker, e.g. "EGFR L858R".')
+    parser.add_argument("--drug-sources", type=str, help='Show sources/publications for a drug, e.g. "Erlotinib".')
 
 
     args = parser.parse_args()
@@ -217,6 +407,15 @@ if __name__ == "__main__":
 
     if args.list_biomarkers:
         _print_biomarkers()
+
+    if args.list_sources:
+        list_sources()
+
+    if args.biomarker_sources:
+        print_sources_for_biomarker(args.biomarker_sources)
+        
+    if args.drug_sources:
+        print_sources_for_drug(args.drug_sources)
 
     if not (args.list_genes or args.list_cancers or args.gene):
         parser.print_help()
