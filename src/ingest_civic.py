@@ -88,17 +88,19 @@ def _merge_civic_evidence(tx, params: Dict[str, Any]) -> Dict[str, int]:
       - EvidenceItem
       - Drug (therapies)
       - Relationships between them
+
+    All nodes/relationships that originate from CIViC are tagged with source='CIViC'.
     """
     cypher = """
     // Gene
     MERGE (g:Gene {symbol: $gene_symbol})
-      ON CREATE SET g.name = $gene_symbol,
+      ON CREATE SET g.name   = $gene_symbol,
                     g.source = 'CIViC'
 
     // Biomarker (molecular profile)
     MERGE (b:Biomarker {name: $biomarker_name})
       ON CREATE SET b.biomarker_type = 'molecular_profile',
-                    b.source = 'CIViC'
+                    b.source         = 'CIViC'
       SET  b.biomarker_type = coalesce(b.biomarker_type, 'molecular_profile')
 
     // Variant node corresponding to this molecular profile
@@ -106,8 +108,12 @@ def _merge_civic_evidence(tx, params: Dict[str, Any]) -> Dict[str, int]:
     MERGE (v:Variant {name: $biomarker_name})
       ON CREATE SET v.variant_type = 'unspecified',
                     v.source       = 'CIViC'
-    MERGE (v)-[:IN_GENE]->(g)
-    MERGE (b)-[:HAS_VARIANT]->(v)
+
+    MERGE (v)-[r1:IN_GENE]->(g)
+      ON CREATE SET r1.source = 'CIViC'
+
+    MERGE (b)-[r2:HAS_VARIANT]->(v)
+      ON CREATE SET r2.source = 'CIViC'
 
     // Disease as CancerType
     MERGE (c:CancerType {name: $disease_name})
@@ -116,7 +122,8 @@ def _merge_civic_evidence(tx, params: Dict[str, Any]) -> Dict[str, int]:
                     c.source     = 'CIViC'
       SET c.doid = coalesce(c.doid, $disease_doid)
 
-    MERGE (b)-[:ASSOCIATED_WITH_CANCER]->(c)
+    MERGE (b)-[r3:ASSOCIATED_WITH_CANCER]->(c)
+      ON CREATE SET r3.source = 'CIViC'
 
     // EvidenceItem
     MERGE (e:EvidenceItem {evidence_id: $evidence_id})
@@ -129,8 +136,11 @@ def _merge_civic_evidence(tx, params: Dict[str, Any]) -> Dict[str, int]:
           e.significance       = $significance,
           e.status             = $status
 
-    MERGE (e)-[:ABOUT_BIOMARKER]->(b)
-    MERGE (e)-[:IN_DISEASE]->(c)
+    MERGE (e)-[r4:ABOUT_BIOMARKER]->(b)
+      ON CREATE SET r4.source = 'CIViC'
+
+    MERGE (e)-[r5:IN_DISEASE]->(c)
+      ON CREATE SET r5.source = 'CIViC'
 
     // Therapies as Drugs
     WITH e, $therapies AS therapies
@@ -139,7 +149,8 @@ def _merge_civic_evidence(tx, params: Dict[str, Any]) -> Dict[str, int]:
         ON CREATE SET d.ncit_id = th.ncit_id,
                       d.source  = 'CIViC'
         SET d.ncit_id = coalesce(d.ncit_id, th.ncit_id)
-      MERGE (e)-[:INVOLVES_DRUG]->(d)
+      MERGE (e)-[r6:INVOLVES_DRUG]->(d)
+        ON CREATE SET r6.source = 'CIViC'
     """
 
     result = tx.run(cypher, **params)
@@ -148,9 +159,6 @@ def _merge_civic_evidence(tx, params: Dict[str, Any]) -> Dict[str, int]:
         "nodes_created": summary.counters.nodes_created,
         "relationships_created": summary.counters.relationships_created,
     }
-
-
-
 
 
 def ingest_evidence_for_gene(
@@ -162,15 +170,21 @@ def ingest_evidence_for_gene(
     Fetch CIViC evidence items for a gene symbol and ingest them into Neo4j.
 
     Returns:
-        (num_evidence_items, nodes_created, relationships_created)
+        (num_evidence_items_ingested, nodes_created, relationships_created)
     """
     items = fetch_evidence_for_symbol(gene_symbol, first=first)
     if not items:
+        print(f"[{gene_symbol}] No CIViC evidence items returned.")
         return 0, 0, 0
 
     total_nodes = 0
     total_rels = 0
     ingested = 0
+
+    # For basic per-gene stats
+    biomarkers_seen: set[str] = set()
+    diseases_seen: set[str] = set()
+    drugs_seen: set[str] = set()
 
     with driver.session() as session:
         for ei in items:
@@ -183,11 +197,21 @@ def ingest_evidence_for_gene(
             mp = ei.get("molecularProfile") or {}
             mp_name = mp.get("name") or f"{gene_symbol} biomarker"
 
+            therapies = ei.get("therapies") or []
+
+            # Update basic stats sets
+            biomarkers_seen.add(mp_name)
+            diseases_seen.add(disease_name)
+            for t in therapies:
+                t_name = t.get("name")
+                if t_name:
+                    drugs_seen.add(t_name)
+
             params: Dict[str, Any] = {
                 "gene_symbol": gene_symbol,
                 "biomarker_name": mp_name,
                 # variant_name is currently unused in Cypher, but we keep it
-                # in case we want to reintroduce Variant nodes later.
+                # in case we want to reintroduce a different Variant naming.
                 "variant_name": extract_variant_name(gene_symbol, mp_name),
                 "disease_name": disease_name,
                 "disease_doid": disease.get("doid"),
@@ -200,7 +224,7 @@ def ingest_evidence_for_gene(
                 "evidence_direction": ei.get("evidenceDirection"),
                 "significance": ei.get("significance"),
                 "status": ei.get("status"),
-                "therapies": build_therapy_params(ei.get("therapies")),
+                "therapies": build_therapy_params(therapies),
             }
 
             stats = session.execute_write(_merge_civic_evidence, params)
@@ -208,7 +232,17 @@ def ingest_evidence_for_gene(
             total_rels += stats["relationships_created"]
             ingested += 1
 
+    # Basic log line per gene
+    print(
+        f"[{gene_symbol}] CIViC stats: "
+        f"{ingested} evidence items, "
+        f"{len(biomarkers_seen)} biomarkers, "
+        f"{len(diseases_seen)} diseases, "
+        f"{len(drugs_seen)} drugs."
+    )
+
     return ingested, total_nodes, total_rels
+
 
 
 def main() -> None:

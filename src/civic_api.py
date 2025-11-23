@@ -13,7 +13,10 @@ from typing import Any, Dict, List, Optional
 
 import requests
 
-CIVIC_GRAPHQL_URL = "https://civicdb.org/api/graphql"
+import os
+
+CIVIC_GRAPHQL_URL = os.getenv("CIVIC_GRAPHQL_URL", "https://civicdb.org/api/graphql")
+
 
 # Same query you already tested in check_civic.py
 EVIDENCE_FOR_SYMBOL_QUERY = """
