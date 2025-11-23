@@ -2,3 +2,5 @@ neo4j
 python-dotenv
 requests
 tqdm
+google-genai
+numpy
