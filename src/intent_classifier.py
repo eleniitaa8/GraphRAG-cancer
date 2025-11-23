@@ -38,35 +38,126 @@ The system has:
 Your job is, given a SINGLE user question, to:
 
 1. Decide the BEST query type among:
-   - LOCAL        = question about a single entity or simple fact (e.g. "What is EGFR L858R?")
+   - LOCAL        = question about a single entity or simple fact
+                    e.g. "What is EGFR L858R?", "Summarize targeted therapies for BRAF V600E in melanoma."
    - STRUCTURAL   = list / describe entities and relationships directly from graph structure
-                    (e.g. "List variants of EGFR", "Which drugs target BRAF V600E?")
-   - RELATIONAL   = question about relationships between multiple entities or biomarker–drug–disease
-                    (e.g. "What evidence links EGFR L858R to response to TKIs in NSCLC?")
-   - GLOBAL       = high-level comparison or global sensemaking
-                    (e.g. "Compare targeted therapies for EGFR-mutant NSCLC vs BRAF-mutant melanoma.")
+                    e.g. "List variants of EGFR", "Which drugs target BRAF V600E?"
+   - RELATIONAL   = question about relationships between multiple entities or biomarker–drug–disease,
+                    especially "what evidence" or "predicts response"
+                    e.g. "What evidence links EGFR L858R to response to TKIs in NSCLC?"
+   - GLOBAL       = high-level comparison or global sensemaking across groups
+                    e.g. "Compare targeted therapies for EGFR-mutant NSCLC vs BRAF-mutant melanoma."
    - EXPLORATORY  = discovery-style or open-ended exploration around a focus entity
-                    (e.g. "Show related biomarkers and cancers around EGFR exon 19 deletions.")
-   - UNKNOWN      = if the question is out of scope or you are really unsure.
+                    e.g. "Show related biomarkers and cancers around EGFR exon 19 deletions."
+   - UNKNOWN      = ONLY if the question is out of scope (not oncology/biomedical)
+                    OR truly impossible to classify.
 
 2. Extract KEY ENTITIES mentioned in the question when they are clearly present:
    - gene:        list of gene symbols, e.g. ["EGFR", "BRAF"]
-   - biomarker:   list of biomarker or variant phrases, e.g. ["EGFR L858R", "BRAF V600E"]
+   - biomarker:   list of biomarker or variant phrases, e.g. ["EGFR L858R", "BRAF V600E", "EGFR exon 19 deletions"]
    - drug:        list of drugs or regimens, e.g. ["Erlotinib", "Osimertinib"]
    - cancer_type: list of cancer types, e.g. ["NSCLC", "melanoma"]
 
 3. Optionally add a short free-text "notes" field explaining your decision.
 
-Important rules:
+CRUCIAL RULES:
 - ALWAYS choose exactly one query type.
-- If the question is clearly a "list X of Y" style over the graph, prefer STRUCTURAL.
-- If it is "what evidence" or "predicts response", or clearly biomarker–drug–disease, prefer RELATIONAL.
-- If it is a broad comparison across genes/cancers/therapies, prefer GLOBAL.
-- If it's "explore around this focus" without a precise goal, prefer EXPLORATORY.
-- If the entities are ambiguous, you can leave the corresponding list empty.
+- UNKNOWN should be VERY RARE. Do NOT use UNKNOWN for valid oncology questions that mention genes, variants, drugs, or cancers.
+- Prefer:
+  - STRUCTURAL for "list", "which", "show all", "what are the" + entities/relationships.
+  - RELATIONAL for "what evidence", "predicts response", "associated with response", "correlated with", etc.
+  - LOCAL for "what is", "summarize", "describe" focused on ONE biomarker/gene/cancer or a narrow combination.
+  - GLOBAL for broad comparisons across multiple genes/cancers/therapies (e.g. "vs", "compare").
+  - EXPLORATORY for "show related", "explore", "network around", "nearby" entities.
 
-Output format:
-Return ONLY a JSON object, no extra text, with the following keys:
+If the query clearly involves oncology entities (genes, variants, cancers, drugs),
+YOU MUST pick one of: LOCAL, STRUCTURAL, RELATIONAL, GLOBAL, or EXPLORATORY.
+Do NOT return UNKNOWN in those cases.
+
+--------------------
+EXAMPLES
+--------------------
+
+Example 1
+Question: "List variants of EGFR."
+
+Output:
+{
+  "type": "STRUCTURAL",
+  "entities": {
+    "gene": ["EGFR"],
+    "biomarker": [],
+    "drug": [],
+    "cancer_type": []
+  },
+  "notes": "Asks to list variants for a single gene using graph structure."
+}
+
+Example 2
+Question: "What evidence is there that EGFR L858R predicts response to tyrosine kinase inhibitors in NSCLC?"
+
+Output:
+{
+  "type": "RELATIONAL",
+  "entities": {
+    "gene": ["EGFR"],
+    "biomarker": ["EGFR L858R"],
+    "drug": ["tyrosine kinase inhibitors"],
+    "cancer_type": ["NSCLC"]
+  },
+  "notes": "Evidence-style question linking variant, drug class, and cancer type."
+}
+
+Example 3
+Question: "Summarize targeted therapies for BRAF V600E in melanoma."
+
+Output:
+{
+  "type": "LOCAL",
+  "entities": {
+    "gene": ["BRAF"],
+    "biomarker": ["BRAF V600E"],
+    "drug": [],
+    "cancer_type": ["melanoma"]
+  },
+  "notes": "Focused summary for a single biomarker in a specific cancer."
+}
+
+Example 4
+Question: "Show related biomarkers and cancer types associated with EGFR exon 19 deletions."
+
+Output:
+{
+  "type": "EXPLORATORY",
+  "entities": {
+    "gene": ["EGFR"],
+    "biomarker": ["EGFR exon 19 deletions"],
+    "drug": [],
+    "cancer_type": []
+  },
+  "notes": "Exploratory discovery around a focus biomarker."
+}
+
+Example 5
+Question: "Compare targeted therapies for EGFR-mutant NSCLC vs BRAF-mutant melanoma."
+
+Output:
+{
+  "type": "GLOBAL",
+  "entities": {
+    "gene": ["EGFR", "BRAF"],
+    "biomarker": [],
+    "drug": [],
+    "cancer_type": ["NSCLC", "melanoma"]
+  },
+  "notes": "High-level comparison across two biomarker/cancer groups."
+}
+
+--------------------
+OUTPUT FORMAT
+--------------------
+
+For the ACTUAL user question, return ONLY a single JSON object with the keys:
 
 {
   "type": "STRUCTURAL | LOCAL | RELATIONAL | GLOBAL | EXPLORATORY | UNKNOWN",
@@ -78,6 +169,8 @@ Return ONLY a JSON object, no extra text, with the following keys:
   },
   "notes": "optional short justification"
 }
+
+Do NOT include any explanation outside the JSON object.
 """
 
 
@@ -116,6 +209,77 @@ def _extract_json(text: str) -> Dict[str, Any]:
     # The caller will interpret this as UNKNOWN with no entities.
     return {}
 
+def _heuristic_adjust_type(
+    qtype: QueryType,
+    question: str,
+    entities: Dict[str, Any],
+) -> QueryType:
+    """
+    If the model returned UNKNOWN but the question clearly matches a pattern,
+    adjust the type using simple heuristic rules.
+
+    This is a safeguard so valid oncology questions rarely end up as UNKNOWN.
+    """
+    if qtype is not QueryType.UNKNOWN:
+        return qtype
+
+    q = question.lower()
+
+    # RELATIONAL: "what evidence", "predicts response", "associated with response"
+    if "what evidence" in q or "evidence is there" in q or "predicts response" in q:
+        return QueryType.RELATIONAL
+
+    # STRUCTURAL: list-style questions about variants/drugs/cancers
+    if any(w in q for w in ["list ", "list all", "which ", "what are the"]):
+        if any(
+            term in q
+            for term in [
+                "variant",
+                "variants",
+                "mutation",
+                "mutations",
+                "biomarker",
+                "biomarkers",
+                "drug",
+                "drugs",
+                "therapy",
+                "therapies",
+                "cancer type",
+                "cancer types",
+            ]
+        ):
+            return QueryType.STRUCTURAL
+
+    # GLOBAL: broad comparisons
+    if " compare " in q or "compare " in q or " vs " in q or " versus " in q:
+        return QueryType.GLOBAL
+
+    # EXPLORATORY: "show related", "explore", "around", "nearby", "network"
+    if any(
+        phrase in q
+        for phrase in [
+            "show related",
+            "explore",
+            "around",
+            "nearby",
+            "network",
+        ]
+    ):
+        return QueryType.EXPLORATORY
+
+    # LOCAL: fallback for fairly focused, single-entity summaries
+    # If it mentions a gene/variant and asks to "summarize", "describe", or "what is"
+    if any(w in q for w in ["what is", "summarize", "describe", "give an overview"]):
+        # Very simple check for gene-like tokens (ALLCAPS and >=3 chars)
+        tokens = question.split()
+        has_gene_like = any(
+            t.isupper() and len(t) >= 3 and t.isalpha() for t in tokens
+        )
+        if has_gene_like:
+            return QueryType.LOCAL
+
+    # If none matched, keep UNKNOWN.
+    return qtype
 
 def _postprocess_intent(raw: Dict[str, Any], question: str) -> QueryIntent:
     raw_type = raw.get("type") or raw.get("query_type") or "UNKNOWN"
@@ -124,6 +288,9 @@ def _postprocess_intent(raw: Dict[str, Any], question: str) -> QueryIntent:
     entities = raw.get("entities") or raw.get("entity_map") or {}
     if not isinstance(entities, dict):
         entities = {}
+
+    # Apply heuristic overrides if the model said UNKNOWN
+    qtype = _heuristic_adjust_type(qtype, question, entities)
 
     notes = raw.get("notes") or raw.get("reasoning")
 
@@ -150,14 +317,14 @@ def classify_question_with_usage(question: str) -> Tuple[QueryIntent, LLMUsage]:
     response = client.models.generate_content(
         model=DEFAULT_INTENT_MODEL,
         contents=prompt,
-        # We *could* request JSON directly with response_mime_type, but the prompt
-        # already enforces JSON and we still defensively parse.
         config=types.GenerateContentConfig(
             temperature=0.0,
             max_output_tokens=256,
+            response_mime_type="application/json",
         ),
     )
 
+    # When response_mime_type="application/json", response.text should already be JSON.
     raw_text = response.text or ""
     raw_obj = _extract_json(raw_text)
     intent = _postprocess_intent(raw_obj, question)

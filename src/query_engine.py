@@ -6,7 +6,7 @@ import json
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, List
+from typing import Any, Dict, Optional, List, Tuple, Union
 
 from .intent_classifier import classify_question_with_usage
 from .llm_metrics import LLMUsage
@@ -96,13 +96,21 @@ def _combine_llm_usage(usages: List[Optional[LLMUsage]]) -> Optional[Dict[str, A
     return result
 
 
-def answer_question(question: str, top_k: int = 4, show_plan: bool = False) -> str:
+def answer_question(
+    question: str,
+    top_k: int = 4,
+    show_plan: bool = False,
+    return_metadata: bool = False,
+) -> Union[str, Tuple[str, Dict[str, Any]]]:
     """
     Main orchestrator entrypoint.
 
     - Classifies the question (+ records classifier LLM metrics).
     - Routes to structural or GraphRAG backend.
     - Logs timings and LLM usage to logs/query_runs.jsonl.
+
+    If return_metadata=True, returns (answer, log_record_dict).
+    Otherwise returns just the answer string.
     """
     overall_t0 = time.perf_counter()
     started_at = _utc_now_iso()
@@ -118,7 +126,6 @@ def answer_question(question: str, top_k: int = 4, show_plan: bool = False) -> s
     backend_usage: Optional[LLMUsage] = None
 
     # ---- Backend phase ----
-      # ---- Backend phase ----
     t_backend_start = time.perf_counter()
 
     if query_type is QueryType.STRUCTURAL:
@@ -129,12 +136,12 @@ def answer_question(question: str, top_k: int = 4, show_plan: bool = False) -> s
 
     elif query_type in (QueryType.LOCAL, QueryType.RELATIONAL):
         backend = "GRAPH_RAG"
-        # New: GraphRAG returns both answer text and real LLMUsage
+        # GraphRAG returns both answer text and real LLMUsage
         answer, backend_usage = answer_biomarker_rag(question, top_k=top_k)
 
     else:
         backend = f"GRAPH_RAG_FALLBACK_{query_type.value}"
-        # New: still get usage from the GraphRAG backend
+        # Still get usage from the GraphRAG backend
         fallback_answer, backend_usage = answer_biomarker_rag(question, top_k=top_k)
         answer = (
             f"[Routing note] Query type {query_type.value} is not yet handled explicitly. "
@@ -178,6 +185,9 @@ def answer_question(question: str, top_k: int = 4, show_plan: bool = False) -> s
         print("Backend:   ", backend)
         print("Entities:  ", json.dumps(intent.get("entities", {}), indent=2))
         print()
+
+    if return_metadata:
+        return answer, log_record
 
     return answer
 
