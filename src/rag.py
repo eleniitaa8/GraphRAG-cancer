@@ -326,7 +326,7 @@ def main() -> None:
     parser.add_argument(
         "--max-output-tokens",
         type=int,
-        default=1024,
+        default=10000,
         help="Maximum number of tokens in the model answer.",
     )
     parser.add_argument(
