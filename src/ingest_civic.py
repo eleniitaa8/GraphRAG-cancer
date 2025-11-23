@@ -76,6 +76,49 @@ def build_therapy_params(therapies: List[Dict[str, Any]] | None) -> List[Dict[st
     return result
 
 
+def build_source_params(source: Dict[str, Any] | None) -> Dict[str, Any] | None:
+    """
+    Normalize CIViC source information into a stable set of parameters.
+
+    We try to build a stable source_id using (in order of preference):
+      - citationId  (e.g. PubMed id)
+      - ascoAbstractId
+      - pmcId
+
+    If none of these are present, we return None and skip creating a Source node.
+    """
+    if not source:
+        return None
+
+    citation_id = source.get("citationId")
+    asco_id = source.get("ascoAbstractId")
+    pmc_id = source.get("pmcId")
+    source_type = source.get("sourceType")
+    title = source.get("title")
+
+    source_id: str | None = None
+    if citation_id:
+        # CIViC citationId is often a PubMed id; we prefix to keep it explicit
+        source_id = f"CIVIC:CIT:{citation_id}"
+    elif asco_id:
+        source_id = f"CIVIC:ASCO:{asco_id}"
+    elif pmc_id:
+        source_id = f"PMC:{pmc_id}"
+
+    # If we still don't have a stable id, skip
+    if not source_id:
+        return None
+
+    return {
+        "source_id": source_id,
+        "source_type": source_type,
+        "citation_id": citation_id,
+        "asco_abstract_id": asco_id,
+        "pmc_id": pmc_id,
+        "title": title,
+    }
+
+
 def _merge_civic_evidence(tx, params: Dict[str, Any]) -> Dict[str, int]:
     """
     Single write transaction for one CIViC evidence item.
@@ -142,8 +185,38 @@ def _merge_civic_evidence(tx, params: Dict[str, Any]) -> Dict[str, int]:
     MERGE (e)-[r5:IN_DISEASE]->(c)
       ON CREATE SET r5.source = 'CIViC'
 
-    // Therapies as Drugs
-    WITH e, $therapies AS therapies
+    // Therapies as Drugs + optional Source node
+    WITH e,
+         $therapies AS therapies,
+         $source_id AS source_id,
+         $source_type AS source_type,
+         $source_citation_id AS source_citation_id,
+         $source_asco_abstract_id AS source_asco_abstract_id,
+         $source_pmc_id AS source_pmc_id,
+         $source_title AS source_title
+
+    // Optional Source node and HAS_SOURCE relationship
+    FOREACH (_ IN CASE WHEN source_id IS NULL THEN [] ELSE [1] END |
+      MERGE (s:Source {source_id: source_id})
+        ON CREATE SET s.source_type       = source_type,
+                      s.citation_id       = source_citation_id,
+                      s.asco_abstract_id  = source_asco_abstract_id,
+                      s.pmc_id            = source_pmc_id,
+                      s.title             = source_title,
+                      s.source            = 'CIViC'
+        SET s.source_type      = coalesce(s.source_type, source_type),
+            s.citation_id      = coalesce(s.citation_id, source_citation_id),
+            s.asco_abstract_id = coalesce(s.asco_abstract_id, source_asco_abstract_id),
+            s.pmc_id           = coalesce(s.pmc_id, source_pmc_id),
+            s.title            = coalesce(s.title, source_title)
+      MERGE (e)-[rs:HAS_SOURCE]->(s)
+        ON CREATE SET rs.source = 'CIViC'
+    )
+
+    // After FOREACH, reintroduce variables for the next step
+    WITH e, therapies
+
+    // Now handle therapies as Drugs
     UNWIND therapies AS th
       MERGE (d:Drug {name: th.name})
         ON CREATE SET d.ncit_id = th.ncit_id,
@@ -199,6 +272,9 @@ def ingest_evidence_for_gene(
 
             therapies = ei.get("therapies") or []
 
+            source = ei.get("source") or {}
+            source_params = build_source_params(source)
+
             # Update basic stats sets
             biomarkers_seen.add(mp_name)
             diseases_seen.add(disease_name)
@@ -225,6 +301,16 @@ def ingest_evidence_for_gene(
                 "significance": ei.get("significance"),
                 "status": ei.get("status"),
                 "therapies": build_therapy_params(therapies),
+                "source_id": (source_params["source_id"] if source_params else None),
+                "source_type": (source_params["source_type"] if source_params else None),
+                "source_citation_id": (
+                    source_params["citation_id"] if source_params else None
+                ),
+                "source_asco_abstract_id": (
+                    source_params["asco_abstract_id"] if source_params else None
+                ),
+                "source_pmc_id": (source_params["pmc_id"] if source_params else None),
+                "source_title": (source_params["title"] if source_params else None),
             }
 
             stats = session.execute_write(_merge_civic_evidence, params)

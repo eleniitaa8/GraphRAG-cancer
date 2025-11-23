@@ -30,3 +30,8 @@ REQUIRE b.name IS UNIQUE;
 CREATE CONSTRAINT evidence_item_id_unique IF NOT EXISTS
 FOR (e:EvidenceItem)
 REQUIRE e.evidence_id IS UNIQUE;
+
+// Ensure each Source node has a unique source_id (for CIViC sources and others)
+CREATE CONSTRAINT source_unique_id IF NOT EXISTS
+FOR (s:Source)
+REQUIRE s.source_id IS UNIQUE;

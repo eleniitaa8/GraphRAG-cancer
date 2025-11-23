@@ -118,3 +118,19 @@ def fetch_evidence_for_symbol(symbol: str, first: int = 50) -> List[Dict[str, An
         variables={"symbol": symbol, "first": first},
     )
     return data["evidenceItems"]["nodes"]
+
+
+# src/civic_api.py
+
+if __name__ == "__main__":
+    # Quick manual test: fetch 1 EGFR evidence item and print its source block
+    items = fetch_evidence_for_symbol("EGFR", first=1)
+    if not items:
+        print("No evidence items returned for EGFR.")
+    else:
+        ev = items[0]
+        print("Example evidence id:", ev.get("id"))
+        print("Source object:")
+        print(ev.get("source"))
+
+
