@@ -13,6 +13,69 @@ from .search import (  # reuse existing logic
     semantic_search,
 )
 
+def _extract_text_from_response(response) -> str | None:
+    """
+    Try to extract a textual answer from a google-genai GenerateContentResponse.
+
+    Strategy:
+    1) Use response.text if present.
+    2) Fall back to candidates[].content.parts[].text.
+    3) As a last resort, try response.to_dict() and search for 'text'-like fields.
+    """
+    # 1) Direct response.text
+    text = getattr(response, "text", None)
+    if isinstance(text, str) and text.strip():
+        return text
+
+    # 2) Look into candidates[].content.parts[].text
+    fragments: list[str] = []
+    candidates = getattr(response, "candidates", None)
+    if candidates:
+        for cand in candidates:
+            content = getattr(cand, "content", None)
+            if content is None:
+                continue
+            parts = getattr(content, "parts", None) or []
+            for part in parts:
+                part_text = getattr(part, "text", None)
+                if isinstance(part_text, str) and part_text.strip():
+                    fragments.append(part_text)
+
+    if fragments:
+        return "\n".join(fragments)
+
+    # 3) Last-resort: use to_dict() and search for any 'text' key
+    if hasattr(response, "to_dict"):
+        try:
+            data = response.to_dict()
+        except Exception:
+            data = None
+        if data:
+            from collections.abc import Mapping
+
+            def _find_text(obj) -> str | None:
+                if isinstance(obj, Mapping):
+                    # Prefer 'text' key
+                    t = obj.get("text")
+                    if isinstance(t, str) and t.strip():
+                        return t
+                    # Recurse into values
+                    for v in obj.values():
+                        r = _find_text(v)
+                        if r:
+                            return r
+                elif isinstance(obj, list):
+                    for v in obj:
+                        r = _find_text(v)
+                        if r:
+                            return r
+                return None
+
+            t = _find_text(data)
+            if isinstance(t, str) and t.strip():
+                return t
+
+    return None
 
 def build_context_block(
     results: List[Tuple[EmbeddedDocument, float]],
@@ -25,6 +88,14 @@ def build_context_block(
 
     for idx, (doc, score) in enumerate(results, start=1):
         text = doc.text.strip()
+
+        # 🔹 Strip the "Key sources (publications)" section from the doc text,
+        # because titles like "FDA approval summary..." seem to trigger
+        # stricter safety behaviour in some cases.
+        marker = "Key sources (publications):"
+        if marker in text:
+            text = text.split(marker, 1)[0].rstrip()
+
         if len(text) > max_chars_per_doc:
             text = text[:max_chars_per_doc].rstrip() + "..."
 
@@ -81,9 +152,12 @@ def generate_answer(
     seed: int | None = None,
 ) -> str:
     """
-    Call Gemini to generate an evidence-based answer using the retrieved context.
+    Gemini call for RAG with robust fallbacks.
 
-    Lower temperature/top_p -> more deterministic, less creative.
+    Stage 1: Normal RAG (context + question).
+    Stage 2: Neutral context-only summarization.
+    Stage 3: As a last resort, answer from model knowledge only
+             (explicitly labeled as a fallback, not strictly RAG).
     """
     load_dotenv()
 
@@ -92,27 +166,11 @@ def generate_answer(
 
     client = genai.Client()
 
-    prompt = f"""
-You are an oncology research assistant.
-
-You have access to evidence summaries from the CIViC database, formatted as biomarker-centric documents.
-Use ONLY the information in the context below to answer the user's question.
-If the context is not sufficient, say that explicitly.
-
-Do NOT give patient-specific treatment recommendations.
-Frame everything as a summary of evidence for research and educational purposes only.
-
-Context:
-{context_block}
-
-User question:
-{question}
-
-Now provide a concise answer that:
-- Mentions relevant biomarkers, cancer types and drugs explicitly.
-- Summarizes the key evidence and, if possible, the trial designs mentioned.
-- States clearly when data is limited or uncertain.
-"""
+    # Clip context a bit just in case
+    MAX_CTX_CHARS = 12000
+    ctx = context_block.strip()
+    if len(ctx) > MAX_CTX_CHARS:
+        ctx = ctx[:MAX_CTX_CHARS].rstrip() + "\n...[context truncated]"
 
     config = types.GenerateContentConfig(
         temperature=temperature,
@@ -123,13 +181,104 @@ Now provide a concise answer that:
         seed=seed,
     )
 
-    response = client.models.generate_content(
+    # ---------- Stage 1: normal RAG prompt ---------- #
+    prompt1 = f"""
+You are an oncology research assistant.
+
+You have access to evidence summaries from the CIViC database, formatted as biomarker-centric documents.
+Use ONLY the information in the context below to answer the user's question.
+If the context is not sufficient, say that explicitly.
+
+Do NOT give patient-specific treatment recommendations.
+Frame everything as a summary of evidence for research and educational purposes only.
+
+Context:
+{ctx}
+
+User question:
+{question}
+
+Now provide a concise answer that:
+- Mentions relevant biomarkers, cancer types and drugs explicitly.
+- Summarizes the key evidence and, if possible, the trial designs mentioned.
+- States clearly when data is limited or uncertain.
+"""
+
+    response1 = client.models.generate_content(
         model=model_name,
-        contents=prompt,
+        contents=prompt1,
         config=config,
     )
+    text1 = getattr(response1, "text", None)
+    if isinstance(text1, str) and text1.strip():
+        client.close()
+        return text1
 
-    return response.text
+    # ---------- Stage 2: context-only neutral summary ---------- #
+    prompt2 = f"""
+You will be given a context about oncology biomarkers, cancer types and therapies.
+
+Your task is to write a short, neutral summary (1-2 paragraphs) of the evidence in the context
+that is relevant to the following topic:
+
+    {question}
+
+IMPORTANT:
+- Do NOT give recommendations or advice.
+- Do NOT say that any therapy "should be used" or "is indicated".
+- ONLY describe what the studies in the context report (designs, populations, outcomes).
+
+Context:
+{ctx}
+"""
+
+    response2 = client.models.generate_content(
+        model=model_name,
+        contents=prompt2,
+        config=config,
+    )
+    text2 = getattr(response2, "text", None)
+    if isinstance(text2, str) and text2.strip():
+        client.close()
+        return text2
+
+    # ---------- Stage 3: fallback to model knowledge only ---------- #
+    # Here we explicitly do NOT use the RAG context, because it seems to be
+    # causing empty outputs in some cases (likely a safety interaction).
+    prompt3 = f"""
+You are an oncology research assistant.
+
+Answer the following question using your own general knowledge of oncology.
+Do NOT give patient-specific treatment recommendations.
+Explain the evidence in a research/educational way (biomarkers, trials, outcomes).
+
+Question:
+{question}
+"""
+
+    response3 = client.models.generate_content(
+        model=model_name,
+        contents=prompt3,
+        config=config,
+    )
+    text3 = getattr(response3, "text", None)
+    client.close()
+
+    if isinstance(text3, str) and text3.strip():
+        # Label clearly that this was not context-grounded.
+        return (
+            "[Fallback: answer generated from model knowledge, "
+            "not restricted to the RAG context.]\n\n"
+            + text3
+        )
+
+    # ---------- Last resort ---------- #
+    return (
+        "[RAG] Model returned no textual output for this question, even after "
+        "a simple fallback summarization prompt and a model-knowledge fallback. "
+        "This strongly suggests a safety filter issue for this question/context "
+        "combination."
+    )
 
 
 def main() -> None:
@@ -235,7 +384,7 @@ def main() -> None:
     )
 
     print("\n===== MODEL ANSWER (RESEARCH / EDUCATIONAL ONLY) =====")
-    print(answer.strip())
+    print((answer or "").strip())
     print("===== END ANSWER =====")
 
 
