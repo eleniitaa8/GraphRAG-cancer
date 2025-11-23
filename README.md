@@ -23,3 +23,11 @@ And stop it with:
 ```bash
 docker compose down
 ```
+
+Then run: 
+```bash
+python -m src.db
+```
+to connect to your Neo4j. 
+
+Access to localhost in a new webpage so you can see the graphical interface of the Neo4j and interact with your nodes and relationships with different queries.
