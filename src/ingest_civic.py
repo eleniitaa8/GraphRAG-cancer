@@ -130,6 +130,7 @@ def _merge_civic_evidence(tx, params: Dict[str, Any]) -> Dict[str, int]:
       - CancerType (disease)
       - EvidenceItem
       - Drug (therapies)
+      - Source (publication/abstract)
       - Relationships between them
 
     All nodes/relationships that originate from CIViC are tagged with source='CIViC'.
@@ -158,12 +159,23 @@ def _merge_civic_evidence(tx, params: Dict[str, Any]) -> Dict[str, int]:
     MERGE (b)-[r2:HAS_VARIANT]->(v)
       ON CREATE SET r2.source = 'CIViC'
 
-    // Disease as CancerType
-    MERGE (c:CancerType {name: $disease_name})
-      ON CREATE SET c.doid       = $disease_doid,
-                    c.short_name = $disease_display_name,
-                    c.source     = 'CIViC'
-      SET c.doid = coalesce(c.doid, $disease_doid)
+    // Disease as CancerType (DOID-first where available)
+    FOREACH (_ IN CASE WHEN $disease_doid IS NOT NULL THEN [1] ELSE [] END |
+      MERGE (c:CancerType {doid: $disease_doid})
+        ON CREATE SET c.name       = $disease_name,
+                      c.short_name = $disease_display_name,
+                      c.source     = 'CIViC'
+        SET c.name       = coalesce(c.name, $disease_name),
+            c.short_name = coalesce(c.short_name, $disease_display_name)
+    )
+    FOREACH (_ IN CASE WHEN $disease_doid IS NULL THEN [1] ELSE [] END |
+      MERGE (c:CancerType {name: $disease_name})
+        ON CREATE SET c.doid       = $disease_doid,
+                      c.short_name = $disease_display_name,
+                      c.source     = 'CIViC'
+        SET c.doid       = coalesce(c.doid, $disease_doid),
+            c.short_name = coalesce(c.short_name, $disease_display_name)
+    )
 
     MERGE (b)-[r3:ASSOCIATED_WITH_CANCER]->(c)
       ON CREATE SET r3.source = 'CIViC'
@@ -216,12 +228,20 @@ def _merge_civic_evidence(tx, params: Dict[str, Any]) -> Dict[str, int]:
     // After FOREACH, reintroduce variables for the next step
     WITH e, therapies
 
-    // Now handle therapies as Drugs
+    // Now handle therapies as Drugs (NCIT-first where available)
     UNWIND therapies AS th
-      MERGE (d:Drug {name: th.name})
-        ON CREATE SET d.ncit_id = th.ncit_id,
-                      d.source  = 'CIViC'
-        SET d.ncit_id = coalesce(d.ncit_id, th.ncit_id)
+      FOREACH (_ IN CASE WHEN th.ncit_id IS NOT NULL THEN [1] ELSE [] END |
+        MERGE (d:Drug {ncit_id: th.ncit_id})
+          ON CREATE SET d.name   = th.name,
+                        d.source = 'CIViC'
+          SET d.name = coalesce(d.name, th.name)
+      )
+      FOREACH (_ IN CASE WHEN th.ncit_id IS NULL THEN [1] ELSE [] END |
+        MERGE (d:Drug {name: th.name})
+          ON CREATE SET d.ncit_id = th.ncit_id,
+                        d.source  = 'CIViC'
+          SET d.ncit_id = coalesce(d.ncit_id, th.ncit_id)
+      )
       MERGE (e)-[r6:INVOLVES_DRUG]->(d)
         ON CREATE SET r6.source = 'CIViC'
     """
