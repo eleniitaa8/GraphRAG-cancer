@@ -31,3 +31,6 @@ neo4j/plugins/
 
 # Local environment variables
 .env
+
+# Generated data exports
+data/exports/
