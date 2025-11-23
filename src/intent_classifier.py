@@ -4,176 +4,199 @@ from __future__ import annotations
 import argparse
 import json
 import os
-from typing import Any, Dict
+from typing import Any, Dict, Tuple
 
 from dotenv import load_dotenv
 from google import genai
+from google.genai import types
 
-from .query_types import QueryIntent, QueryType, EntityMap, normalize_query_type
+from .llm_metrics import LLMUsage, build_usage_from_response
+from .query_types import QueryIntent, QueryType, normalize_query_type
 
-# Ensure .env is loaded so GEMINI_API_KEY is available
 load_dotenv()
 
-# You can tweak this model name later if needed
-DEFAULT_INTENT_MODEL = "gemini-2.5-flash"
+# You can override this in .env, e.g. INTENT_MODEL=gemini-2.5-flash-lite
+DEFAULT_INTENT_MODEL = os.getenv("INTENT_MODEL", "gemini-2.5-flash")
 
-
-_INTENT_SYSTEM_PROMPT = """
-You are an intent classifier and entity extractor for an oncology-focused assistant
-backed by a Neo4j knowledge graph.
-
-Your job is to:
-1) Classify the user's question into ONE of these query types:
-   - LOCAL: Questions about a single entity or simple fact.
-     Examples:
-       - "What is EGFR L858R?"
-       - "Explain the significance of BRAF V600E in melanoma."
-   - STRUCTURAL: Questions asking to LIST or ENUMERATE things directly from the graph.
-     Examples:
-       - "List variants of EGFR."
-       - "Which drugs target BRAF V600E?"
-       - "Show me all cancer types associated with EGFR exon 19 deletions."
-   - RELATIONAL: Questions about relationships between multiple entities, often multi-hop.
-     Examples:
-       - "Which EGFR resistance mutations are associated with second-line therapies?"
-       - "How do BRAF inhibitors interact with EGFR mutations in lung cancer?"
-   - GLOBAL: Broad comparison, overview or synthesis questions across multiple entities,
-             diseases, or strategies.
-     Examples:
-       - "Compare targeted therapies for EGFR-mutant NSCLC and BRAF-mutant melanoma."
-       - "Give an overview of biomarkers used to guide targeted therapies in lung cancer."
-   - EXPLORATORY: Open-ended or discovery-style questions that ask to explore the graph
-                  around some pivot entity or concept.
-     Examples:
-       - "Show related biomarkers and cancers around EGFR exon 19 deletions."
-       - "What other biomarkers are connected to BRAF in melanoma?"
-   - UNKNOWN: If the question does not fit clearly in the above or is out of scope.
-
-2) Extract entities from the question where they are CLEARLY mentioned.
-   Use these keys in the 'entities' map WHEN APPLICABLE:
-     - "gene": list of gene symbols (e.g. ["EGFR", "BRAF"])
-     - "variant": variant names without gene if used alone (e.g. ["L858R", "V600E"])
-     - "biomarker": combined gene+variant or named biomarker (e.g. ["EGFR L858R"])
-     - "drug": drug names (e.g. ["Erlotinib", "Gefitinib"])
-     - "cancer_type": cancer or disease terms (e.g. ["NSCLC", "melanoma"])
-   If you are not sure about an entity, DO NOT GUESS. Simply omit it.
-
-3) Return a SINGLE JSON object with the following fields:
-   - "type": one of "LOCAL", "STRUCTURAL", "RELATIONAL", "GLOBAL", "EXPLORATORY", "UNKNOWN"
-   - "entities": an object mapping entity_type -> list of strings
-   - "raw_question": the original user question
-   - "notes": a short optional string explaining your reasoning or any uncertainty
-
-IMPORTANT:
-- The output MUST be valid JSON.
-- Do NOT include any explanation outside the JSON.
-- If something is not applicable, you may omit the field or use an empty list/object.
-"""
+_client: genai.Client | None = None
 
 
 def _get_client() -> genai.Client:
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY is not set in environment or .env")
-    return genai.Client(api_key=api_key)
+    global _client
+    if _client is None:
+        _client = genai.Client()  # GEMINI_API_KEY picked up from env
+    return _client
+
+
+_INTENT_PROMPT = """You are an intent classifier for an oncology knowledge graph assistant.
+
+The system has:
+- A Neo4j graph with nodes: Gene, Variant, Biomarker, CancerType, Drug, EvidenceItem, Source.
+- Graph-centric structural queries (Cypher).
+- A biomarker-centric GraphRAG engine that can answer many local/relational questions from CIViC-derived evidence.
+
+Your job is, given a SINGLE user question, to:
+
+1. Decide the BEST query type among:
+   - LOCAL        = question about a single entity or simple fact (e.g. "What is EGFR L858R?")
+   - STRUCTURAL   = list / describe entities and relationships directly from graph structure
+                    (e.g. "List variants of EGFR", "Which drugs target BRAF V600E?")
+   - RELATIONAL   = question about relationships between multiple entities or biomarker–drug–disease
+                    (e.g. "What evidence links EGFR L858R to response to TKIs in NSCLC?")
+   - GLOBAL       = high-level comparison or global sensemaking
+                    (e.g. "Compare targeted therapies for EGFR-mutant NSCLC vs BRAF-mutant melanoma.")
+   - EXPLORATORY  = discovery-style or open-ended exploration around a focus entity
+                    (e.g. "Show related biomarkers and cancers around EGFR exon 19 deletions.")
+   - UNKNOWN      = if the question is out of scope or you are really unsure.
+
+2. Extract KEY ENTITIES mentioned in the question when they are clearly present:
+   - gene:        list of gene symbols, e.g. ["EGFR", "BRAF"]
+   - biomarker:   list of biomarker or variant phrases, e.g. ["EGFR L858R", "BRAF V600E"]
+   - drug:        list of drugs or regimens, e.g. ["Erlotinib", "Osimertinib"]
+   - cancer_type: list of cancer types, e.g. ["NSCLC", "melanoma"]
+
+3. Optionally add a short free-text "notes" field explaining your decision.
+
+Important rules:
+- ALWAYS choose exactly one query type.
+- If the question is clearly a "list X of Y" style over the graph, prefer STRUCTURAL.
+- If it is "what evidence" or "predicts response", or clearly biomarker–drug–disease, prefer RELATIONAL.
+- If it is a broad comparison across genes/cancers/therapies, prefer GLOBAL.
+- If it's "explore around this focus" without a precise goal, prefer EXPLORATORY.
+- If the entities are ambiguous, you can leave the corresponding list empty.
+
+Output format:
+Return ONLY a JSON object, no extra text, with the following keys:
+
+{
+  "type": "STRUCTURAL | LOCAL | RELATIONAL | GLOBAL | EXPLORATORY | UNKNOWN",
+  "entities": {
+    "gene": [...],
+    "biomarker": [...],
+    "drug": [...],
+    "cancer_type": [...]
+  },
+  "notes": "optional short justification"
+}
+"""
 
 
 def _build_prompt(question: str) -> str:
-    # Simple concatenation of instructions + question
-    return _INTENT_SYSTEM_PROMPT + "\n\nUser question:\n" + question.strip()
+    return _INTENT_PROMPT + f'\n\nUser question:\n"{question}"\n'
 
 
 def _extract_json(text: str) -> Dict[str, Any]:
     """
-    Try to parse a JSON object from the model's text.
-
-    We FIRST try json.loads directly. If that fails, we do a naive
-    substring search between the first '{' and the last '}'.
+    Try to parse a JSON object out of the model output.
+    The model *should* output only JSON, but we are defensive.
     """
     text = text.strip()
 
-    # Easiest case: response is pure JSON
+    # First try direct JSON
     try:
-        return json.loads(text)
-    except json.JSONDecodeError:
+        obj = json.loads(text)
+        if isinstance(obj, dict):
+            return obj
+    except Exception:
         pass
 
-    # Fallback: try to grab the first {...} block
+    # Fallback: look for the first {...} block
     start = text.find("{")
     end = text.rfind("}")
-    if start != -1 and end != -1 and end > start:
-        snippet = text[start : end + 1]
+    if start != -1 and end != -1 and start < end:
+        candidate = text[start : end + 1]
         try:
-            return json.loads(snippet)
-        except json.JSONDecodeError:
+            obj = json.loads(candidate)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
             pass
 
-    # If everything fails, return an empty dict
+    # If parsing fails (including empty text), return empty dict.
+    # The caller will interpret this as UNKNOWN with no entities.
     return {}
 
 
-def classify_question(question: str) -> QueryIntent:
-    """
-    Classify a free-text question into a QueryIntent using Gemini.
-    """
-    client = _get_client()
-    prompt = _build_prompt(question)
+def _postprocess_intent(raw: Dict[str, Any], question: str) -> QueryIntent:
+    raw_type = raw.get("type") or raw.get("query_type") or "UNKNOWN"
+    qtype = normalize_query_type(str(raw_type))
 
-    # Low temperature: we want stable, non-creative output
-    response = client.models.generate_content(
-        model=DEFAULT_INTENT_MODEL,
-        contents=prompt,
-        config={"temperature": 0.0, "max_output_tokens": 512},
-    )
+    entities = raw.get("entities") or raw.get("entity_map") or {}
+    if not isinstance(entities, dict):
+        entities = {}
 
-    # The google-genai client exposes the main text as `response.text`
-    raw_text = response.text or ""
-    raw_obj = _extract_json(raw_text)
-
-    # Build a safe QueryIntent with defaults
-    entities: EntityMap = {}
-
-    raw_entities = raw_obj.get("entities") or {}
-    if isinstance(raw_entities, dict):
-        for key, value in raw_entities.items():
-            if isinstance(value, list):
-                cleaned = [str(v).strip() for v in value if str(v).strip()]
-                if cleaned:
-                    entities[str(key)] = cleaned
-            elif isinstance(value, str) and value.strip():
-                entities[str(key)] = [value.strip()]
-
-    qtype_enum: QueryType = normalize_query_type(raw_obj.get("type"))
-    notes = raw_obj.get("notes")
-    if notes is not None:
-        notes = str(notes)
+    notes = raw.get("notes") or raw.get("reasoning")
 
     intent: QueryIntent = {
-        "type": qtype_enum.value,  # store as canonical string
+        "type": qtype.value,
         "entities": entities,
         "raw_question": question,
     }
     if notes:
-        intent["notes"] = notes
+        intent["notes"] = str(notes)
+    return intent
 
+
+def classify_question_with_usage(question: str) -> Tuple[QueryIntent, LLMUsage]:
+    """
+    Run the intent classifier and return (intent, llm_usage).
+
+    llm_usage always has calls=1; token/count/cost fields may be None if usage
+    metadata is not available from the SDK.
+    """
+    client = _get_client()
+    prompt = _build_prompt(question)
+
+    response = client.models.generate_content(
+        model=DEFAULT_INTENT_MODEL,
+        contents=prompt,
+        # We *could* request JSON directly with response_mime_type, but the prompt
+        # already enforces JSON and we still defensively parse.
+        config=types.GenerateContentConfig(
+            temperature=0.0,
+            max_output_tokens=256,
+        ),
+    )
+
+    raw_text = response.text or ""
+    raw_obj = _extract_json(raw_text)
+    intent = _postprocess_intent(raw_obj, question)
+
+    usage = build_usage_from_response(response, model=DEFAULT_INTENT_MODEL)
+    if usage is None:
+        # We still know we made one call, but tokens/cost are unknown.
+        usage = LLMUsage(
+            model=DEFAULT_INTENT_MODEL,
+            prompt_tokens=None,
+            output_tokens=None,
+            total_tokens=None,
+            calls=1,
+        )
+
+    return intent, usage
+
+
+def classify_question(question: str) -> QueryIntent:
+    """
+    Backwards-compatible helper that only returns the QueryIntent.
+    Existing callers (including the CLI) can keep using this.
+    """
+    intent, _usage = classify_question_with_usage(question)
     return intent
 
 
 def _cli() -> None:
     parser = argparse.ArgumentParser(
-        description="Classify an oncology question into a query type and entities."
+        description="Classify a free-text oncology question into a query type and extract entities."
     )
     parser.add_argument(
         "--question",
-        "-q",
         required=True,
-        help="User question to classify (e.g. 'List variants of EGFR')",
+        help="User question to classify",
     )
-
     args = parser.parse_args()
-    question: str = args.question
 
-    intent = classify_question(question)
+    intent = classify_question(args.question)
     print(json.dumps(intent, indent=2, ensure_ascii=False))
 
 

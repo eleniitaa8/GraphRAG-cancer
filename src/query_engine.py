@@ -3,147 +3,228 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import time
-from datetime import datetime
-from typing import Optional
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Optional, List
 
-from .intent_classifier import classify_question
+from .intent_classifier import classify_question_with_usage
+from .llm_metrics import LLMUsage
 from .query_types import QueryIntent, QueryType, normalize_query_type
 from .strategies.structural import answer_structural
 from .strategies.biomarker_rag import answer_biomarker_rag
 
-LOG_PATH = "logs/query_runs.jsonl"
+LOG_PATH = Path("logs/query_runs.jsonl")
+
+# If your GraphRAG pipeline uses a different model name, you can change this
+# or move it to an environment variable later.
+GRAPH_RAG_MODEL_NAME = "gemini-2.5-flash"
 
 
-def _ensure_log_dir() -> None:
-    directory = os.path.dirname(LOG_PATH)
-    if directory and not os.path.exists(directory):
-        os.makedirs(directory, exist_ok=True)
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
-def _log_run(record: dict) -> None:
-    """
-    Append a single JSONL record to logs/query_runs.jsonl.
-    Best-effort: failures should not crash the main flow.
-    """
-    _ensure_log_dir()
-    with open(LOG_PATH, "a", encoding="utf-8") as f:
+def _append_log(record: Dict[str, Any]) -> None:
+    LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with LOG_PATH.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
-def answer_question(
-    question: str,
-    top_k: int = 4,
-    show_plan: bool = False,
-    embeddings_path: Optional[str] = None,
-) -> str:
+def _combine_llm_usage(usages: List[Optional[LLMUsage]]) -> Optional[Dict[str, Any]]:
     """
-    High-level entry point:
-      - classify the question
-      - route to the appropriate backend
-      - log telemetry
-      - return the answer as a string
+    Aggregate a list of LLMUsage objects into a single summary.
+
+    - Sums tokens where they are known.
+    - Sums calls.
+    - Sums costs ONLY if all contributing usages have known cost.
+      If any segment has calls>0 and unknown cost, the total cost is set to None.
     """
-    start_monotonic = time.monotonic()
-    started_at = datetime.utcnow().isoformat() + "Z"
+    any_usage = False
+    prompt_sum = 0
+    output_sum = 0
+    total_sum = 0
+    calls_sum = 0
 
-    # 1) classification
-    intent: QueryIntent = classify_question(question)
-    qtype_enum: QueryType = normalize_query_type(intent.get("type"))
-    qtype_str = qtype_enum.value
+    cost_usd_sum = 0.0
+    cost_eur_sum = 0.0
+    any_cost_known = False
+    any_cost_unknown_segment = False
 
-    # 2) routing
-    backend = "GRAPH_RAG_FALLBACK"
-    answer: str
+    for u in usages:
+        if u is None:
+            continue
 
-    if qtype_enum == QueryType.STRUCTURAL:
+        any_usage = True
+        calls_sum += u.calls
+
+        if u.prompt_tokens is not None:
+            prompt_sum += u.prompt_tokens
+        if u.output_tokens is not None:
+            output_sum += u.output_tokens
+        if u.total_tokens is not None:
+            total_sum += u.total_tokens
+
+        if u.calls > 0:
+            if u.cost_usd is None and u.cost_eur is None:
+                any_cost_unknown_segment = True
+            else:
+                any_cost_known = True
+                if u.cost_usd is not None:
+                    cost_usd_sum += u.cost_usd
+                if u.cost_eur is not None:
+                    cost_eur_sum += u.cost_eur
+
+    if not any_usage:
+        return None
+
+    if total_sum == 0 and (prompt_sum or output_sum):
+        total_sum = prompt_sum + output_sum
+
+    # Si hay algún segmento con coste desconocido, el total se considera desconocido.
+    if any_cost_unknown_segment:
+        cost_usd_total = None
+        cost_eur_total = None
+    else:
+        cost_usd_total = round(cost_usd_sum, 6) if any_cost_known and cost_usd_sum != 0.0 else None
+        cost_eur_total = round(cost_eur_sum, 6) if any_cost_known and cost_eur_sum != 0.0 else None
+
+    result: Dict[str, Any] = {
+        "prompt_tokens": prompt_sum or None,
+        "output_tokens": output_sum or None,
+        "total_tokens": total_sum or None,
+        "calls": calls_sum or None,
+        "cost_usd": cost_usd_total,
+        "cost_eur": cost_eur_total,
+    }
+    return result
+
+
+def answer_question(question: str, top_k: int = 4, show_plan: bool = False) -> str:
+    """
+    Main orchestrator entrypoint.
+
+    - Classifies the question (+ records classifier LLM metrics).
+    - Routes to structural or GraphRAG backend.
+    - Logs timings and LLM usage to logs/query_runs.jsonl.
+    """
+    overall_t0 = time.perf_counter()
+    started_at = _utc_now_iso()
+
+    # ---- Classification phase ----
+    t_class_start = time.perf_counter()
+    intent, classifier_usage = classify_question_with_usage(question)
+    t_class_end = time.perf_counter()
+    classification_seconds = t_class_end - t_class_start
+
+    query_type = normalize_query_type(intent["type"])
+    backend = ""
+    backend_usage: Optional[LLMUsage] = None
+
+    # ---- Backend phase ----
+    t_backend_start = time.perf_counter()
+
+    if query_type is QueryType.STRUCTURAL:
         backend = "STRUCTURAL"
         answer = answer_structural(intent)
-    elif qtype_enum in (QueryType.LOCAL, QueryType.RELATIONAL):
+        # No LLM calls in this backend
+        backend_usage = None
+
+    elif query_type in (QueryType.LOCAL, QueryType.RELATIONAL):
         backend = "GRAPH_RAG"
-        answer = answer_biomarker_rag(question, top_k=top_k, embeddings_path=embeddings_path)
+        answer = answer_biomarker_rag(question, top_k=top_k)
+        # We know there is *at least* one LLM call in GraphRAG, but we don't yet
+        # have token-level usage wired through, so we record calls=1 and leave
+        # tokens/cost as unknown (None).
+        backend_usage = LLMUsage(
+            model=GRAPH_RAG_MODEL_NAME,
+            prompt_tokens=None,
+            output_tokens=None,
+            total_tokens=None,
+            calls=1,
+        )
+
     else:
-        backend = f"GRAPH_RAG_FALLBACK_{qtype_str}"
-        routing_note = (
-            f"[Routing note] Query type {qtype_str} is not yet handled explicitly. "
+        backend = f"GRAPH_RAG_FALLBACK_{query_type.value}"
+        answer = (
+            f"[Routing note] Query type {query_type.value} is not yet handled explicitly. "
             "Falling back to biomarker GraphRAG.\n\n"
+            + answer_biomarker_rag(question, top_k=top_k)
         )
-        answer = routing_note + answer_biomarker_rag(
-            question, top_k=top_k, embeddings_path=embeddings_path
+        backend_usage = LLMUsage(
+            model=GRAPH_RAG_MODEL_NAME,
+            prompt_tokens=None,
+            output_tokens=None,
+            total_tokens=None,
+            calls=1,
         )
 
-    finished_at = datetime.utcnow().isoformat() + "Z"
-    duration = time.monotonic() - start_monotonic
+    t_backend_end = time.perf_counter()
+    backend_seconds = t_backend_end - t_backend_start
 
-    # 3) telemetry
-    record = {
+    finished_at = _utc_now_iso()
+    duration_seconds = time.perf_counter() - overall_t0
+
+    llm_total = _combine_llm_usage([classifier_usage, backend_usage])
+
+    log_record: Dict[str, Any] = {
         "question": question,
         "intent": intent,
-        "query_type": qtype_str,
+        "query_type": query_type.value,
         "backend": backend,
         "top_k": top_k,
         "started_at": started_at,
         "finished_at": finished_at,
-        "duration_seconds": duration,
+        "duration_seconds": duration_seconds,
+        "timings": {
+            "classification_seconds": classification_seconds,
+            "backend_seconds": backend_seconds,
+        },
+        "llm_usage": {
+            "classifier": classifier_usage.to_dict(),
+            "backend": backend_usage.to_dict() if backend_usage else None,
+            "total": llm_total,
+        },
     }
-    try:
-        _log_run(record)
-    except Exception:
-        # We don't want logging issues to crash answering
-        pass
 
-    # 4) optionally show the "plan"
+    _append_log(log_record)
+
     if show_plan:
-        plan_lines = [
-            "====== QUERY PLAN ======",
-            f"Query type: {qtype_str}",
-            f"Backend:    {backend}",
-            "Entities:   "
-            + json.dumps(intent.get("entities", {}), ensure_ascii=False, indent=2),
-        ]
-        plan_text = "\n".join(plan_lines)
-        return f"{plan_text}\n\n====== ANSWER ======\n{answer}"
+        print("====== QUERY PLAN ======")
+        print("Query type:", query_type.value)
+        print("Backend:   ", backend)
+        print("Entities:  ", json.dumps(intent.get("entities", {}), indent=2))
+        print()
 
     return answer
 
 
 def _cli() -> None:
     parser = argparse.ArgumentParser(
-        description="GraphRAG Cancer – query engine with intent classification and routing."
+        description="End-to-end query engine: intent classification + routing + answer."
     )
     parser.add_argument(
         "--question",
-        "-q",
         required=True,
-        help="User question to answer.",
+        help="User question in free text",
     )
     parser.add_argument(
         "--top-k",
         type=int,
         default=4,
-        help="Top-k documents to retrieve in the GraphRAG backend (default: 4).",
-    )
-    parser.add_argument(
-        "--embeddings",
-        type=str,
-        default=None,
-        help="Path to biomarker embeddings JSONL (defaults to internal strategy default).",
+        help="Top-k documents/biomarkers for RAG backends.",
     )
     parser.add_argument(
         "--show-plan",
         action="store_true",
-        help="If set, print the classification + routing plan before the answer.",
+        help="Print routing plan (intent, backend) before the answer.",
     )
 
     args = parser.parse_args()
 
-    answer = answer_question(
-        question=args.question,
-        top_k=args.top_k,
-        show_plan=bool(args.show_plan),
-        embeddings_path=args.embeddings,
-    )
+    answer = answer_question(args.question, top_k=args.top_k, show_plan=args.show_plan)
+
+    print("====== ANSWER ======")
     print(answer)
 
 
