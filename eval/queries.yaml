@@ -1,0 +1,51 @@
+# eval/queries.yaml
+
+- id: egfr_variants
+  question: "List variants of EGFR."
+  expected_type: STRUCTURAL
+  expected_backend: STRUCTURAL
+
+- id: egfr_l858r_evidence
+  question: "What evidence is there that EGFR L858R predicts response to tyrosine kinase inhibitors in NSCLC?"
+  expected_type: RELATIONAL
+  expected_backend: GRAPH_RAG
+
+- id: braf_v600e_melanoma
+  question: "Summarize targeted therapies for BRAF V600E in melanoma."
+  expected_type: LOCAL
+  expected_backend: GRAPH_RAG
+
+- id: exploratory_egfr_network
+  question: "Show related biomarkers and cancer types associated with EGFR exon 19 deletions."
+  expected_type: EXPLORATORY
+  expected_backend: GRAPH_RAG_FALLBACK_EXPLORATORY
+
+- id: egfr_drugs_structural
+  question: "Which drugs target EGFR?"
+  expected_type: STRUCTURAL
+  expected_backend: STRUCTURAL
+
+- id: global_egfr_vs_braf
+  question: "Compare targeted therapies for EGFR-mutant NSCLC vs BRAF-mutant melanoma."
+  expected_type: GLOBAL
+  expected_backend: GRAPH_RAG_FALLBACK_GLOBAL
+
+- id: local_egfr_exon19_summary
+  question: "What is an EGFR exon 19 deletion and how is it treated in NSCLC?"
+  expected_type: LOCAL
+  expected_backend: GRAPH_RAG
+
+- id: relational_braf_v600e_combo
+  question: "What evidence links BRAF V600E in melanoma to combined dabrafenib and trametinib therapy?"
+  expected_type: RELATIONAL
+  expected_backend: GRAPH_RAG
+
+- id: exploratory_braf_network
+  question: "Explore related biomarkers and cancer types around BRAF mutations."
+  expected_type: EXPLORATORY
+  expected_backend: GRAPH_RAG_FALLBACK_EXPLORATORY
+
+- id: non_oncology_chess
+  question: "Explain the basic rules of chess."
+  expected_type: UNKNOWN
+  expected_backend: GRAPH_RAG_FALLBACK_UNKNOWN
