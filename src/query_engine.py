@@ -16,10 +16,6 @@ from .strategies.biomarker_rag import answer_biomarker_rag
 
 LOG_PATH = Path("logs/query_runs.jsonl")
 
-# If your GraphRAG pipeline uses a different model name, you can change this
-# or move it to an environment variable later.
-GRAPH_RAG_MODEL_NAME = "gemini-2.5-flash"
-
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -122,6 +118,7 @@ def answer_question(question: str, top_k: int = 4, show_plan: bool = False) -> s
     backend_usage: Optional[LLMUsage] = None
 
     # ---- Backend phase ----
+      # ---- Backend phase ----
     t_backend_start = time.perf_counter()
 
     if query_type is QueryType.STRUCTURAL:
@@ -132,31 +129,17 @@ def answer_question(question: str, top_k: int = 4, show_plan: bool = False) -> s
 
     elif query_type in (QueryType.LOCAL, QueryType.RELATIONAL):
         backend = "GRAPH_RAG"
-        answer = answer_biomarker_rag(question, top_k=top_k)
-        # We know there is *at least* one LLM call in GraphRAG, but we don't yet
-        # have token-level usage wired through, so we record calls=1 and leave
-        # tokens/cost as unknown (None).
-        backend_usage = LLMUsage(
-            model=GRAPH_RAG_MODEL_NAME,
-            prompt_tokens=None,
-            output_tokens=None,
-            total_tokens=None,
-            calls=1,
-        )
+        # New: GraphRAG returns both answer text and real LLMUsage
+        answer, backend_usage = answer_biomarker_rag(question, top_k=top_k)
 
     else:
         backend = f"GRAPH_RAG_FALLBACK_{query_type.value}"
+        # New: still get usage from the GraphRAG backend
+        fallback_answer, backend_usage = answer_biomarker_rag(question, top_k=top_k)
         answer = (
             f"[Routing note] Query type {query_type.value} is not yet handled explicitly. "
             "Falling back to biomarker GraphRAG.\n\n"
-            + answer_biomarker_rag(question, top_k=top_k)
-        )
-        backend_usage = LLMUsage(
-            model=GRAPH_RAG_MODEL_NAME,
-            prompt_tokens=None,
-            output_tokens=None,
-            total_tokens=None,
-            calls=1,
+            + fallback_answer
         )
 
     t_backend_end = time.perf_counter()
