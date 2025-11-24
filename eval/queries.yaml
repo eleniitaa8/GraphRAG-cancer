@@ -8,7 +8,7 @@
 - id: egfr_l858r_evidence
   question: "What evidence is there that EGFR L858R predicts response to tyrosine kinase inhibitors in NSCLC?"
   expected_type: RELATIONAL
-  expected_backend: GRAPH_RAG
+  expected_backend: RELATIONAL
 
 - id: braf_v600e_melanoma
   question: "Summarize targeted therapies for BRAF V600E in melanoma."
@@ -39,7 +39,7 @@
 - id: relational_braf_v600e_combo
   question: "What evidence links BRAF V600E in melanoma to combined dabrafenib and trametinib therapy?"
   expected_type: RELATIONAL
-  expected_backend: GRAPH_RAG
+  expected_backend: RELATIONAL
 
 # Exploratory BRAF neighborhood
 - id: exploratory_braf_network
@@ -47,17 +47,22 @@
   expected_type: EXPLORATORY
   expected_backend: EXPLORATORY
 
-# NEW: exploratory BRAF-mutant melanoma network (BRAF + melanoma focus)
+# exploratory BRAF-mutant melanoma network (BRAF + melanoma focus)
 - id: exploratory_braf_melanoma_network
   question: "Explore biomarkers, genes and drugs related to BRAF-mutant melanoma."
   expected_type: EXPLORATORY
   expected_backend: EXPLORATORY
 
-# NEW: exploratory NSCLC-centered view (cancer-type focus)
+# exploratory NSCLC-centered view (cancer-type focus)
 - id: exploratory_nsclc_network
   question: "Explore genes, biomarkers and drugs associated with non-small cell lung carcinoma."
   expected_type: EXPLORATORY
   expected_backend: EXPLORATORY
+
+- id: egfr_l858r_osimertinib_nsclc
+  question: "Explain how EGFR L858R in NSCLC is related to osimertinib in the knowledge graph."
+  expected_type: RELATIONAL
+  expected_backend: RELATIONAL
 
 - id: non_oncology_chess
   question: "Explain the basic rules of chess."

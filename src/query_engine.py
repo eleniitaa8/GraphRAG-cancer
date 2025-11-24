@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import time
 from datetime import datetime, timezone
@@ -14,6 +15,13 @@ from .query_types import QueryIntent, QueryType, normalize_query_type
 from .strategies.structural import answer_structural
 from .strategies.biomarker_rag import answer_biomarker_rag
 from .strategies.exploratory import answer_exploratory
+from .strategies.relational import run_relational_backend
+
+# Relational backend configuration
+RELATIONAL_STRATEGY = os.getenv("RELATIONAL_STRATEGY", "shortest_path")
+RELATIONAL_MAX_HOPS = int(os.getenv("RELATIONAL_MAX_HOPS", "4"))
+RELATIONAL_MAX_PATHS = int(os.getenv("RELATIONAL_MAX_PATHS", "20"))
+
 
 LOG_PATH = Path("logs/query_runs.jsonl")
 
@@ -102,6 +110,7 @@ def answer_question(
     top_k: int = 4,
     show_plan: bool = False,
     return_metadata: bool = False,
+    relational_strategy: Optional[str] = None,
 ) -> Union[str, Tuple[str, Dict[str, Any]]]:
     """
     Main orchestrator entrypoint.
@@ -125,36 +134,78 @@ def answer_question(
     intent.setdefault("raw_question", question)
 
     query_type = normalize_query_type(intent["type"])
+    effective_relational_strategy = relational_strategy or RELATIONAL_STRATEGY
     backend = ""
     backend_usage: Optional[LLMUsage] = None
 
+    # ---- Simple rule-based override for knowledge-graph relational queries ----
+    q_lower = question.lower()
+    if "knowledge graph" in q_lower and "related" in q_lower:
+        if query_type != QueryType.RELATIONAL:
+            # Keep a trace of the original classification
+            intent["original_type"] = intent["type"]
+            intent["type"] = "RELATIONAL"
+            query_type = QueryType.RELATIONAL
+
     # ---- Backend phase ----
     t_backend_start = time.perf_counter()
-    
-    if query_type is QueryType.STRUCTURAL:
+
+    if query_type == QueryType.STRUCTURAL:
         backend = "STRUCTURAL"
+        t0_backend = time.time()
         answer = answer_structural(intent)
-        # No LLM calls in this backend
+        backend_seconds = time.time() - t0_backend
         backend_usage = None
 
-    elif query_type in (QueryType.LOCAL, QueryType.RELATIONAL):
+    elif query_type == QueryType.LOCAL:
         backend = "GRAPH_RAG"
-        # GraphRAG returns both answer text and real LLMUsage
-        answer, backend_usage = answer_biomarker_rag(question, top_k=top_k)
+        t0_backend = time.time()
+        answer, backend_usage = answer_biomarker_rag(question, top_k)
+        backend_seconds = time.time() - t0_backend
 
-    elif query_type is QueryType.EXPLORATORY:
+    elif query_type == QueryType.RELATIONAL:
+        # Primary: path-based relational backend
+        backend = "RELATIONAL"
+        t0_backend = time.time()
+        relational_text, num_paths = run_relational_backend(
+            intent,
+            strategy=effective_relational_strategy,
+            max_hops=RELATIONAL_MAX_HOPS,
+            max_paths=RELATIONAL_MAX_PATHS,
+        )
+        backend_seconds = time.time() - t0_backend
+        backend_usage = None  # TODO: instrument LLM usage for RELATIONAL in Sprint 12
+
+        if num_paths == 0:
+            # Fallback to GraphRAG when no explicit graph paths found
+            backend = "RELATIONAL_FALLBACK_GRAPH_RAG"
+            t0_backend = time.time()
+            fallback_answer, backend_usage = answer_biomarker_rag(question, top_k)
+            backend_seconds = time.time() - t0_backend
+            answer = (
+                "[Routing note] The relational graph backend did not find explicit "
+                f"paths within {RELATIONAL_MAX_HOPS} hops. Falling back to a GraphRAG "
+                "answer for this question.\n\n"
+                + fallback_answer
+            )
+        else:
+            answer = relational_text
+
+    elif query_type == QueryType.EXPLORATORY:
         backend = "EXPLORATORY"
-        # Exploratory backend: graph neighborhood + one LLM call
+        t0_backend = time.time()
         answer, backend_usage = answer_exploratory(intent)
-        # backend_usage is currently None (rag.generate_answer doesn't expose usage yet)
+        backend_seconds = time.time() - t0_backend
 
     else:
-        # GLOBAL, UNKNOWN, or anything not yet explicitly supported → fallback to GraphRAG
+        # GLOBAL or UNKNOWN fallback
         backend = f"GRAPH_RAG_FALLBACK_{query_type.value}"
-        fallback_answer, backend_usage = answer_biomarker_rag(question, top_k=top_k)
+        t0_backend = time.time()
+        fallback_answer, backend_usage = answer_biomarker_rag(question, top_k)
+        backend_seconds = time.time() - t0_backend
         answer = (
-            f"[Routing note] Query type {query_type.value} is not yet handled explicitly. "
-            "Falling back to biomarker GraphRAG.\n\n"
+            f"[Routing note] Query type {query_type.value} does not have a dedicated "
+            "backend yet. Falling back to GraphRAG.\n\n"
             + fallback_answer
         )
 
@@ -221,13 +272,40 @@ def _cli() -> None:
         action="store_true",
         help="Print routing plan (intent, backend) before the answer.",
     )
+    parser.add_argument(
+        "--return-metadata",
+        action="store_true",
+        help="Return metadata (log record) in addition to the answer.",
+    )
+    parser.add_argument(
+        "--relational-strategy",
+        choices=["shortest_path", "k_hop_paths", "neighborhood"],
+        default=None,
+        help="Path search strategy for RELATIONAL queries (default: shortest_path or RELATIONAL_STRATEGY env var).",
+    )
 
     args = parser.parse_args()
 
-    answer = answer_question(args.question, top_k=args.top_k, show_plan=args.show_plan)
+    rel_strategy = args.relational_strategy
 
-    print("====== ANSWER ======")
-    print(answer)
+    result = answer_question(
+        args.question,
+        top_k=args.top_k,
+        show_plan=args.show_plan,
+        return_metadata=args.return_metadata,
+        relational_strategy=rel_strategy,
+    )
+
+    if args.return_metadata:
+        answer, metadata = result  # type: ignore[misc]
+        print("====== ANSWER ======")
+        print(answer)
+        print()
+        print("====== METADATA ======")
+        print(json.dumps(metadata, indent=2, ensure_ascii=False))
+    else:
+        print("====== ANSWER ======")
+        print(result)
 
 
 if __name__ == "__main__":
