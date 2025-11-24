@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from ..db import get_driver
 from ..query_types import QueryIntent
-from ..rag import generate_answer as rag_generate_answer
+from ..rag import generate_answer_with_usage
 from ..llm_metrics import LLMUsage
 
 import os
@@ -483,7 +483,7 @@ def answer_exploratory(
     )
 
     # 🔹 Use the existing RAG helper: it returns just a string.
-    answer_text = rag_generate_answer(
+    answer_text, response, usage = generate_answer_with_usage(
         question=question,
         context_block=context_block,
         model_name=model_name,
@@ -491,8 +491,11 @@ def answer_exploratory(
         max_output_tokens=model_max_tokens,
     )
 
-    # rag.generate_answer doesn't expose usage metadata, so we return None for now.
-    return answer_text, None
+    if usage is None and response is not None:
+        # Should be rare; keep signature stable.
+        usage = None
+
+    return answer_text, usage
 
 
 if __name__ == "__main__":

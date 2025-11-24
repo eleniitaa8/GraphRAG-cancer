@@ -10,7 +10,8 @@ from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from ..query_types import QueryIntent
 from ..db import get_driver
 from ..graph_context import build_graph_context_for_biomarkers, format_graph_context
-from ..rag import generate_answer as rag_generate_answer
+from ..rag import generate_answer_with_usage
+from ..llm_metrics import LLMUsage
 
 
 KIND_TO_LABEL = {
@@ -708,7 +709,7 @@ def run_relational_backend(
     strategy: str = "shortest_path",
     max_hops: int = 4,
     max_paths: int = 20,
-) -> Tuple[str, int]:
+) -> Tuple[str, int, Optional[LLMUsage]]:
     """
     Internal helper for the orchestrator.
 
@@ -723,6 +724,7 @@ def run_relational_backend(
     Returns:
         answer_text: str  - LLM-generated answer, grounded in the graph + evidence context.
         num_paths:   int  - number of paths that were found (for fallback logic).
+        usage:       Optional[LLMUsage] - LLM cost/usage for the final summarization.
     """
     strategy_enum = RelationalSearchStrategy.from_string(strategy)
     question = intent.get("raw_question") or "No raw_question provided in QueryIntent."
@@ -749,7 +751,7 @@ def run_relational_backend(
                 "Relational backend: no origin entities could be inferred from the question. "
                 "Cannot run path-based reasoning. (A GraphRAG fallback may still be appropriate.)"
             )
-            return text, 0
+            return text, 0, None
 
         origin_ids, _origin_info = _resolve_entities_to_node_ids(session, roles.origins)
         target_ids, _target_info = _resolve_entities_to_node_ids(session, roles.targets)
@@ -774,7 +776,7 @@ def run_relational_backend(
             strategy_enum,
             max_hops,
         )
-        return no_paths_text, 0
+        return no_paths_text, 0, None
 
     # ---------- 1) Graph-structure context from paths ---------- #
     path_context_block = _summarize_paths(
@@ -811,7 +813,7 @@ def run_relational_backend(
     # ---------- 3) Final LLM answer using the combined context ---------- #
     model_name, model_temp, model_max_tokens = _get_relational_model_config()
 
-    llm_answer = rag_generate_answer(
+    llm_answer, response, usage = generate_answer_with_usage(
         question=question,
         context_block=combined_context_block,
         model_name=model_name,
@@ -826,7 +828,10 @@ def run_relational_backend(
         + combined_context_block
     )
 
-    return final_answer, num_paths
+    if usage is None and response is not None:
+        usage = None
+
+    return final_answer, num_paths, usage
 
 
 def answer_relational(
@@ -841,7 +846,7 @@ def answer_relational(
 
     The orchestrator should use run_relational_backend(...) to also get num_paths.
     """
-    text, _ = run_relational_backend(
+    text, _, _ = run_relational_backend(
         intent,
         strategy=strategy,
         max_hops=max_hops,

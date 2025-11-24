@@ -167,14 +167,13 @@ def answer_question(
         # Primary: path-based relational backend
         backend = "RELATIONAL"
         t0_backend = time.time()
-        relational_text, num_paths = run_relational_backend(
+        relational_text, num_paths, backend_usage = run_relational_backend(
             intent,
             strategy=effective_relational_strategy,
             max_hops=RELATIONAL_MAX_HOPS,
             max_paths=RELATIONAL_MAX_PATHS,
         )
         backend_seconds = time.time() - t0_backend
-        backend_usage = None  # TODO: instrument LLM usage for RELATIONAL in Sprint 12
 
         if num_paths == 0:
             # Fallback to GraphRAG when no explicit graph paths found

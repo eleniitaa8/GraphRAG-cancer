@@ -1,6 +1,6 @@
 import argparse
 import os
-from typing import List, Tuple
+from typing import Any, List, Optional, Tuple
 
 from dotenv import load_dotenv
 from google import genai
@@ -12,6 +12,7 @@ from .search import (  # reuse existing logic
     load_embedded_documents,
     semantic_search,
 )
+from .llm_metrics import LLMUsage, build_usage_from_response
 
 def _extract_text_from_response(response) -> str | None:
     """
@@ -159,6 +160,34 @@ def generate_answer(
     Stage 3: As a last resort, answer from model knowledge only
              (explicitly labeled as a fallback, not strictly RAG).
     """
+    answer, _resp, _usage = generate_answer_with_usage(
+        question=question,
+        context_block=context_block,
+        model_name=model_name,
+        temperature=temperature,
+        max_output_tokens=max_output_tokens,
+        top_p=top_p,
+        top_k=top_k,
+        seed=seed,
+    )
+    return answer
+
+
+def generate_answer_with_usage(
+    question: str,
+    context_block: str,
+    model_name: str = "gemini-2.5-flash",
+    temperature: float = 0.1,
+    max_output_tokens: int = 1024,
+    top_p: float = 0.9,
+    top_k: int = 40,
+    seed: Optional[int] = None,
+) -> Tuple[str, Optional[Any], Optional[LLMUsage]]:
+    """
+    Enhanced variant of generate_answer that also returns:
+      - the raw Gemini response used for the final answer (or None if no call succeeded),
+      - an LLMUsage object built from that response (or None).
+    """
     load_dotenv()
 
     if not os.getenv("GEMINI_API_KEY"):
@@ -209,10 +238,11 @@ Now provide a concise answer that:
         contents=prompt1,
         config=config,
     )
-    text1 = getattr(response1, "text", None)
+    text1 = _extract_text_from_response(response1)
     if isinstance(text1, str) and text1.strip():
+        usage = build_usage_from_response(response1, model=model_name)
         client.close()
-        return text1
+        return text1.strip(), response1, usage
 
     # ---------- Stage 2: context-only neutral summary ---------- #
     prompt2 = f"""
@@ -237,10 +267,11 @@ Context:
         contents=prompt2,
         config=config,
     )
-    text2 = getattr(response2, "text", None)
+    text2 = _extract_text_from_response(response2)
     if isinstance(text2, str) and text2.strip():
+        usage = build_usage_from_response(response2, model=model_name)
         client.close()
-        return text2
+        return text2.strip(), response2, usage
 
     # ---------- Stage 3: fallback to model knowledge only ---------- #
     # Here we explicitly do NOT use the RAG context, because it seems to be
@@ -261,16 +292,17 @@ Question:
         contents=prompt3,
         config=config,
     )
-    text3 = getattr(response3, "text", None)
+    text3 = _extract_text_from_response(response3)
     client.close()
 
     if isinstance(text3, str) and text3.strip():
         # Label clearly that this was not context-grounded.
+        usage = build_usage_from_response(response3, model=model_name)
         return (
             "[Fallback: answer generated from model knowledge, "
             "not restricted to the RAG context.]\n\n"
-            + text3
-        )
+            + text3.strip()
+        ), response3, usage
 
     # ---------- Last resort ---------- #
     return (
@@ -278,7 +310,7 @@ Question:
         "a simple fallback summarization prompt and a model-knowledge fallback. "
         "This strongly suggests a safety filter issue for this question/context "
         "combination."
-    )
+    ), None, None
 
 
 def main() -> None:

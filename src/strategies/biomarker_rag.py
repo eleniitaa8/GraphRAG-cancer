@@ -5,7 +5,7 @@ import os
 from typing import Optional, Tuple
 
 from ..rag_graph import run_graph_rag
-from ..llm_metrics import LLMUsage, build_usage_from_response
+from ..llm_metrics import LLMUsage
 
 # Default location for your biomarker embeddings
 DEFAULT_EMBEDDINGS_PATH = "data/exports/biomarker_embeddings.jsonl"
@@ -61,7 +61,7 @@ def answer_biomarker_rag(
     embed_model_name = embedding_model or DEFAULT_GRAPH_RAG_EMBEDDING_MODEL
 
     try:
-        answer_text, response, _context_block = run_graph_rag(
+        answer_text, response, _context_block, usage = run_graph_rag(
             question=question,
             embeddings_path=path,
             top_k=top_k,
@@ -79,15 +79,5 @@ def answer_biomarker_rag(
         )
         return error_msg, None
 
-    usage: Optional[LLMUsage] = None
-    if response is not None:
-        try:
-            usage = build_usage_from_response(response, model=model_name)
-        except Exception as exc:
-            # If usage extraction fails, we don't want to kill the answer.
-            # You can optionally log this somewhere else.
-            # For now, just leave usage as None.
-            _ = exc  # silence 'unused variable' if you don't log it
-            usage = None
-
+    # usage already built inside run_graph_rag for consistency
     return answer_text, usage
