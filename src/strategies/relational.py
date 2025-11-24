@@ -710,6 +710,7 @@ def run_relational_backend(
     max_hops: int = 4,
     max_paths: int = 20,
     return_context: bool = False,
+    include_context_block: bool = True,
 ) -> Tuple[str, int, Optional[LLMUsage], Optional[str]]:
     """
     Internal helper for the orchestrator.
@@ -825,9 +826,13 @@ def run_relational_backend(
 
     final_answer = (
         llm_answer
-        + "\n\n---\n\n"
-        + "Graph + evidence context used for this answer (derived from Neo4j and CIViC):\n\n"
-        + combined_context_block
+        + (
+            "\n\n---\n\n"
+            "Graph + evidence context used for this answer (derived from Neo4j and CIViC):\n\n"
+            + combined_context_block
+            if include_context_block
+            else ""
+        )
     )
 
     if usage is None and response is not None:

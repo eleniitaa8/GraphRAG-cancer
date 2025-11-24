@@ -102,6 +102,7 @@ def run_demo(question: str, *, expected_type: Optional[str], expected_backend: O
         answer_text, num_paths, backend_usage, context_used = run_relational_backend(
             intent,
             strategy=relational_strategy,
+            include_context_block=False,
             return_context=True,
         )
         backend_time = time.perf_counter() - t0

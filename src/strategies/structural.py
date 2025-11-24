@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from typing import Any, Dict, List
 
 from dotenv import load_dotenv
@@ -38,6 +39,35 @@ def _run_query(cypher: str, parameters: Dict[str, Any]) -> List[Dict[str, Any]]:
             return [dict(record) for record in result]
     finally:
         driver.close()
+
+
+def _infer_gene_from_question(question: str) -> List[str]:
+    """
+    Fallback: if the classifier didn't extract a gene, try to infer it from the question
+    and validate against the graph.
+    """
+    if not question:
+        return []
+
+    # Simple token heuristic: uppercase alphanumerics length >=3
+    tokens = re.findall(r"[A-Za-z0-9]+", question)
+    candidates = [t for t in tokens if t.isupper() and len(t) >= 3]
+
+    inferred: List[str] = []
+    seen = set()
+    for sym in candidates:
+        if sym in seen:
+            continue
+        rows = _run_query(
+            "MATCH (g:Gene) WHERE toLower(g.symbol)=toLower($sym) RETURN g.symbol AS sym LIMIT 1",
+            {"sym": sym},
+        )
+        if rows:
+            val = rows[0].get("sym") or sym
+            inferred.append(val)
+            seen.add(val)
+
+    return inferred
 
 
 def list_variants_for_gene(gene_symbol: str) -> List[Dict[str, Any]]:
@@ -100,6 +130,8 @@ def answer_structural(intent: QueryIntent) -> str:
 
     entities = intent.get("entities") or {}
     genes = entities.get("gene") or []
+    if not genes:
+        genes = _infer_gene_from_question(intent.get("raw_question") or "")
     if not genes:
         return (
             "I recognized this as a structural question, but no gene entity was detected. "
