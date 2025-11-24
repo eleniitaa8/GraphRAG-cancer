@@ -38,6 +38,12 @@ You must provide a `.env` file (not committed to Git) with at least:
 NEO4J_URI=bolt://localhost:7687
 NEO4J_USER=neo4j
 NEO4J_PASSWORD=neo4j123
+GEMINI_API_KEY=your_key_here
+# Optional overrides
+INTENT_MODEL=gemini-2.5-flash
+GRAPH_RAG_MODEL=gemini-2.5-flash
+GRAPH_RAG_TEMPERATURE=0.0
+GRAPH_RAG_MAX_OUTPUT_TOKENS=10000
 ```
 
 ---
@@ -288,19 +294,44 @@ List biomarker summaries (cancers, drugs, evidence):
 
 `   python -m src.queries --list-biomarkers   `
 
-### 6\. Export RAG documents
+### 6\. Build RAG documents and embeddings (GraphRAG pipeline)
 
-Generate biomarker-centric RAG documents and export them to JSONL:
+Generate biomarker-centric documents and embeddings used by GraphRAG and other LLM backends:
 
-`   python -m src.export --biomarkers-out data/exports/biomarker_documents.jsonl   `
+```
+python -m src.export --biomarkers-out data/exports/biomarker_documents.jsonl
+python -m src.embeddings --input data/exports/biomarker_documents.jsonl --output data/exports/biomarker_embeddings.jsonl
+```
 
-Each line of the resulting file is a JSON object with:
+### 7\. Sprint 12 demo benchmark (all backends + LLM metrics)
 
-*   id – biomarker-based identifier
-    
-*   text – summary text suitable for embedding
-    
-*   metadata – structured fields (biomarker, type, cancers, drugs, num\_evidence, source, etc.)
-    
+Run the expanded benchmark that exercises STRUCTURAL, GRAPH_RAG, EXPLORATORY, RELATIONAL, and fallback paths. Logs include LLM usage for classifier + backend.
 
-These can be used later in a GraphRAG / vector-store based retrieval system with an LLM.
+```
+python -m src.eval_bench --eval-file eval/queries_sprint12.yaml --top-k 4
+```
+
+Outputs:
+- Per-query routing (type/backend), latency, and a 500-char answer preview.
+- Flags if LLM usage is missing for any LLM-backed strategy.
+- Saves detailed records to `logs/eval_results.jsonl` and full runs to `logs/query_runs.jsonl`.
+
+### 8\. Direct strategy CLIs (bypass the intent classifier)
+
+You can exercise each backend directly for debugging and demos:
+
+```
+# Structural (no LLM)
+python -m src.strategy_cli structural --question "List variants of EGFR" --gene EGFR
+
+# GraphRAG (LOCAL)
+python -m src.strategy_cli graph_rag --question "Summarize targeted therapies for BRAF V600E in melanoma."
+
+# Exploratory (graph neighborhood + LLM summary)
+python -m src.strategy_cli exploratory --question "Explore biomarkers, genes and drugs related to BRAF-mutant melanoma." --gene BRAF --cancer-type melanoma
+
+# Relational (path-based reasoning)
+python -m src.strategy_cli relational --question "Explain how EGFR L858R in NSCLC is related to osimertinib in the knowledge graph."
+```
+
+Each CLI prints the answer and, where applicable, backend `LLMUsage` (tokens, cost).

@@ -709,7 +709,8 @@ def run_relational_backend(
     strategy: str = "shortest_path",
     max_hops: int = 4,
     max_paths: int = 20,
-) -> Tuple[str, int, Optional[LLMUsage]]:
+    return_context: bool = False,
+) -> Tuple[str, int, Optional[LLMUsage], Optional[str]]:
     """
     Internal helper for the orchestrator.
 
@@ -725,6 +726,7 @@ def run_relational_backend(
         answer_text: str  - LLM-generated answer, grounded in the graph + evidence context.
         num_paths:   int  - number of paths that were found (for fallback logic).
         usage:       Optional[LLMUsage] - LLM cost/usage for the final summarization.
+        context:     Optional[str] - combined context fed to the LLM (when return_context=True).
     """
     strategy_enum = RelationalSearchStrategy.from_string(strategy)
     question = intent.get("raw_question") or "No raw_question provided in QueryIntent."
@@ -751,7 +753,7 @@ def run_relational_backend(
                 "Relational backend: no origin entities could be inferred from the question. "
                 "Cannot run path-based reasoning. (A GraphRAG fallback may still be appropriate.)"
             )
-            return text, 0, None
+            return text, 0, None, None
 
         origin_ids, _origin_info = _resolve_entities_to_node_ids(session, roles.origins)
         target_ids, _target_info = _resolve_entities_to_node_ids(session, roles.targets)
@@ -776,7 +778,7 @@ def run_relational_backend(
             strategy_enum,
             max_hops,
         )
-        return no_paths_text, 0, None
+        return no_paths_text, 0, None, None
 
     # ---------- 1) Graph-structure context from paths ---------- #
     path_context_block = _summarize_paths(
@@ -831,7 +833,7 @@ def run_relational_backend(
     if usage is None and response is not None:
         usage = None
 
-    return final_answer, num_paths, usage
+    return final_answer, num_paths, usage, combined_context_block if return_context else None
 
 
 def answer_relational(
@@ -846,7 +848,7 @@ def answer_relational(
 
     The orchestrator should use run_relational_backend(...) to also get num_paths.
     """
-    text, _, _ = run_relational_backend(
+    text, _, _, _ = run_relational_backend(
         intent,
         strategy=strategy,
         max_hops=max_hops,

@@ -167,7 +167,7 @@ def answer_question(
         # Primary: path-based relational backend
         backend = "RELATIONAL"
         t0_backend = time.time()
-        relational_text, num_paths, backend_usage = run_relational_backend(
+        relational_text, num_paths, backend_usage, _ctx = run_relational_backend(
             intent,
             strategy=effective_relational_strategy,
             max_hops=RELATIONAL_MAX_HOPS,
@@ -193,7 +193,7 @@ def answer_question(
     elif query_type == QueryType.EXPLORATORY:
         backend = "EXPLORATORY"
         t0_backend = time.time()
-        answer, backend_usage = answer_exploratory(intent)
+        answer, backend_usage, _ctx = answer_exploratory(intent)
         backend_seconds = time.time() - t0_backend
 
     else:

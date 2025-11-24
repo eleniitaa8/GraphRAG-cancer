@@ -50,6 +50,22 @@ def _run_single_query(
         expected_backend is None or backend == expected_backend
     )
 
+    # LLM usage sanity: required for any backend that is not purely structural.
+    # For exploratory, we allow no usage when the backend short-circuits due to missing focus.
+    def _backend_requires_llm(name: str | None) -> bool:
+        if not name:
+            return False
+        return "STRUCTURAL" not in name
+
+    backend_usage = (llm_usage or {}).get("backend")
+    usage_ok = True
+    if _backend_requires_llm(backend):
+        usage_ok = backend_usage is not None
+        if not usage_ok:
+            lower_answer = (answer or "").lower()
+            if "couldn't identify a clear focus" in lower_answer or "could not identify a clear focus" in lower_answer:
+                usage_ok = True
+
     result: Dict[str, Any] = {
         "id": qid,
         "question": question,
@@ -61,6 +77,7 @@ def _run_single_query(
         "backend_match": backend_match,
         "duration_seconds": elapsed,
         "llm_usage": llm_usage,
+        "usage_ok": usage_ok,
         # Optionally include the answer for manual inspection
         "answer_preview": (answer or "")[:500],
     }
@@ -99,11 +116,13 @@ def run_benchmark(
         res = _run_single_query(item, top_k=top_k, save_log=save_log)
         results.append(res)
 
+        usage_note = "" if res.get("usage_ok") else " [usage missing]"
         print(
             f"- {res.get('id') or '(no id)'}:"
             f" type={res['predicted_type']} (exp={res.get('expected_type')})"
             f", backend={res['predicted_backend']} (exp={res.get('expected_backend')})"
             f", duration={res['duration_seconds']:.3f}s"
+            f"{usage_note}"
         )
 
     # ---- Summary stats ----
@@ -114,6 +133,14 @@ def run_benchmark(
 
     type_matches = sum(1 for r in results if r["type_match"])
     backend_matches = sum(1 for r in results if r["backend_match"])
+    usage_checks = sum(
+        1
+        for r in results
+        if ("STRUCTURAL" not in (r["predicted_backend"] or "")) and r.get("usage_ok")
+    )
+    llm_expected = sum(
+        1 for r in results if "STRUCTURAL" not in (r["predicted_backend"] or "")
+    )
 
     # Average cost & latency
     total_cost_usd = 0.0
@@ -137,6 +164,8 @@ def run_benchmark(
     print(f"Queries evaluated: {n}")
     print(f"Type accuracy:     {type_matches}/{n} ({type_matches/n:.1%})")
     print(f"Backend accuracy:  {backend_matches}/{n} ({backend_matches/n:.1%})")
+    if llm_expected > 0:
+        print(f"LLM usage present: {usage_checks}/{llm_expected} ({usage_checks/llm_expected:.1%})")
     print(f"Avg latency/query: {avg_latency:.3f} s")
 
     if avg_cost_usd is not None:

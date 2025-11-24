@@ -1,0 +1,68 @@
+# eval/queries_sprint12.yaml
+#
+# Expanded benchmark covering all backends plus a deliberate relational fallback.
+
+- id: structural_braf_variants
+  question: "List variants of BRAF."
+  expected_type: STRUCTURAL
+  expected_backend: STRUCTURAL
+
+- id: structural_braf_drugs
+  question: "Which drugs target BRAF?"
+  expected_type: STRUCTURAL
+  expected_backend: STRUCTURAL
+
+- id: local_braf_v600k_melanoma
+  question: "Summarize targeted therapies for BRAF V600K in melanoma."
+  expected_type: LOCAL
+  expected_backend: GRAPH_RAG
+
+- id: relational_egfr_l858r_tki_nsclc
+  question: "What evidence links EGFR L858R to tyrosine kinase inhibitors in NSCLC?"
+  expected_type: RELATIONAL
+  expected_backend: RELATIONAL
+
+- id: relational_egfr_l858r_osimertinib_nsclc
+  question: "Explain how EGFR L858R in NSCLC is related to osimertinib in the knowledge graph."
+  expected_type: RELATIONAL
+  expected_backend: RELATIONAL
+
+- id: relational_braf_v600e_combo
+  question: "What evidence links BRAF V600E in melanoma to combined dabrafenib and trametinib therapy?"
+  expected_type: RELATIONAL
+  expected_backend: RELATIONAL
+
+- id: relational_fallback_egfr_aspirin
+  question: "In the knowledge graph, how is EGFR L858R in NSCLC related to aspirin?"
+  expected_type: RELATIONAL
+  expected_backend: RELATIONAL
+
+- id: exploratory_egfr_exon19_network
+  question: "Show related biomarkers and cancer types associated with EGFR exon 19 deletions."
+  expected_type: EXPLORATORY
+  expected_backend: EXPLORATORY
+
+- id: exploratory_melanoma_drugs
+  question: "Explore drugs associated with melanoma in the graph."
+  expected_type: EXPLORATORY
+  expected_backend: EXPLORATORY
+
+- id: exploratory_braf_focus
+  question: "Explore biomarkers, genes and drugs related to BRAF-mutant melanoma."
+  expected_type: EXPLORATORY
+  expected_backend: EXPLORATORY
+
+- id: global_egfr_vs_braf
+  question: "Compare targeted therapies for EGFR-mutant NSCLC vs BRAF-mutant melanoma."
+  expected_type: GLOBAL
+  expected_backend: GRAPH_RAG_FALLBACK_GLOBAL
+
+- id: local_egfr_exon19_summary
+  question: "What is an EGFR exon 19 deletion and how is it treated in NSCLC?"
+  expected_type: LOCAL
+  expected_backend: GRAPH_RAG
+
+- id: unknown_chess_rules
+  question: "Explain the basic rules of chess."
+  expected_type: UNKNOWN
+  expected_backend: GRAPH_RAG_FALLBACK_UNKNOWN

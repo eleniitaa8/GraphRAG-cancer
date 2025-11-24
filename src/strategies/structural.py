@@ -49,7 +49,7 @@ def list_variants_for_gene(gene_symbol: str) -> List[Dict[str, Any]]:
     cypher = """
     MATCH (g:Gene {symbol: $gene_symbol})<-[:IN_GENE]-(v:Variant)
     RETURN DISTINCT
-        coalesce(v.name, v.id, $gene_symbol + ' variant') AS name,
+        coalesce(v.name, v.symbol, $gene_symbol + ' variant') AS name,
         properties(v) AS props
     ORDER BY name
     """
@@ -70,7 +70,7 @@ def list_drugs_for_gene(gene_symbol: str) -> List[Dict[str, Any]]:
     MATCH (e:EvidenceItem)-[:ABOUT_BIOMARKER]->(b)
     MATCH (e)-[:INVOLVES_DRUG]->(d:Drug)
     RETURN DISTINCT
-        coalesce(d.name, d.id, 'Unknown drug') AS name,
+        coalesce(d.name, d.symbol, 'Unknown drug') AS name,
         properties(d) AS props
     ORDER BY name
     """

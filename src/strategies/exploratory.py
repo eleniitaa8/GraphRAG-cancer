@@ -33,6 +33,50 @@ ENTITY_PRIORITY = [
 ]
 
 
+def _infer_entities_from_question_with_graph(
+    session,
+    question: str,
+    limit_per_kind: int = 5,
+) -> Dict[str, List[str]]:
+    """
+    Fallback: if the classifier returned no entities, scan the raw question
+    against node names/symbols to recover likely entities for exploratory focus.
+    """
+    q = (question or "").strip()
+    if not q:
+        return {}
+
+    inferred: Dict[str, List[str]] = {}
+    kind_label_pairs = [
+        ("biomarker", "Biomarker"),
+        ("gene", "Gene"),
+        ("variant", "Variant"),
+        ("cancer_type", "CancerType"),
+        ("drug", "Drug"),
+    ]
+
+    for kind, label in kind_label_pairs:
+        cypher = f"""
+        MATCH (n:{label})
+        WHERE (
+          (n.name   IS NOT NULL AND toLower($q) CONTAINS toLower(n.name)) OR
+          (n.symbol IS NOT NULL AND toLower($q) CONTAINS toLower(n.symbol))
+        )
+        RETURN DISTINCT coalesce(n.symbol, n.name) AS name
+        LIMIT $limit
+        """
+        rows = session.run(cypher, q=q, limit=limit_per_kind).data()
+        names = [
+            (r.get("name") or "").strip()
+            for r in rows
+            if isinstance(r.get("name"), str) and (r.get("name") or "").strip()
+        ]
+        if names:
+            inferred[kind] = names
+
+    return inferred
+
+
 def _resolve_focus_node(
     session,
     label: str,
@@ -108,6 +152,15 @@ def choose_focus_entity(intent: QueryIntent) -> FocusSpec | None:
 
     driver = get_driver()
     with driver.session() as session:
+        # If no entities detected, try to infer directly from the raw question
+        if not any(v for v in entities.values()):
+            inferred = _infer_entities_from_question_with_graph(
+                session,
+                intent.get("raw_question") or "",
+            )
+            if inferred:
+                entities = inferred
+
         for key, label, prop in ENTITY_PRIORITY:
             values: list[str] = entities.get(key) or []
             for raw_value in values:
@@ -453,7 +506,8 @@ def answer_exploratory(
     model: Optional[str] = None,
     temperature: Optional[float] = None,
     max_output_tokens: Optional[int] = None,
-) -> Tuple[str, Optional[LLMUsage]]:
+    return_context: bool = False,
+) -> Tuple[str, Optional[LLMUsage], Optional[str]]:
     """
     Uses Neo4j to explore a neighborhood around the focus entity and returns
     an LLM-generated answer, along with LLMUsage metadata (currently None).
@@ -469,6 +523,7 @@ def answer_exploratory(
         return (
             "I couldn't identify a clear focus entity (biomarker, gene, cancer type, or drug) "
             "from your question to run an exploratory graph search.",
+            None,
             None,
         )
 
@@ -492,10 +547,9 @@ def answer_exploratory(
     )
 
     if usage is None and response is not None:
-        # Should be rare; keep signature stable.
         usage = None
 
-    return answer_text, usage
+    return answer_text, usage, context_block if return_context else None
 
 
 if __name__ == "__main__":
@@ -529,7 +583,7 @@ if __name__ == "__main__":
         print("===== END GRAPH CONTEXT =====\n")
 
         # 2) Call the exploratory backend (which will call the LLM with the same hop radius)
-        answer, usage = answer_exploratory(demo_intent, max_hops=demo_max_hops)
+        answer, usage, _ctx = answer_exploratory(demo_intent, max_hops=demo_max_hops)
         print("=== LLM exploratory answer ===")
         print(answer)
         if usage:

@@ -66,7 +66,7 @@ def _cmd_graph_rag(args: argparse.Namespace) -> None:
 
 def _cmd_exploratory(args: argparse.Namespace) -> None:
     intent = _build_intent("EXPLORATORY", args.question, _parse_entities(args))
-    answer, usage = answer_exploratory(
+    answer, usage, _ctx = answer_exploratory(
         intent,
         max_hops=args.max_hops,
         model=args.model,
