@@ -15,10 +15,11 @@
   expected_type: LOCAL
   expected_backend: GRAPH_RAG
 
+# EXPERIMENTAL: exploratory EGFR exon 19 deletion network
 - id: exploratory_egfr_network
   question: "Show related biomarkers and cancer types associated with EGFR exon 19 deletions."
   expected_type: EXPLORATORY
-  expected_backend: GRAPH_RAG_FALLBACK_EXPLORATORY
+  expected_backend: EXPLORATORY
 
 - id: egfr_drugs_structural
   question: "Which drugs target EGFR?"
@@ -40,10 +41,23 @@
   expected_type: RELATIONAL
   expected_backend: GRAPH_RAG
 
+# Exploratory BRAF neighborhood
 - id: exploratory_braf_network
   question: "Explore related biomarkers and cancer types around BRAF mutations."
   expected_type: EXPLORATORY
-  expected_backend: GRAPH_RAG_FALLBACK_EXPLORATORY
+  expected_backend: EXPLORATORY
+
+# NEW: exploratory BRAF-mutant melanoma network (BRAF + melanoma focus)
+- id: exploratory_braf_melanoma_network
+  question: "Explore biomarkers, genes and drugs related to BRAF-mutant melanoma."
+  expected_type: EXPLORATORY
+  expected_backend: EXPLORATORY
+
+# NEW: exploratory NSCLC-centered view (cancer-type focus)
+- id: exploratory_nsclc_network
+  question: "Explore genes, biomarkers and drugs associated with non-small cell lung carcinoma."
+  expected_type: EXPLORATORY
+  expected_backend: EXPLORATORY
 
 - id: non_oncology_chess
   question: "Explain the basic rules of chess."
