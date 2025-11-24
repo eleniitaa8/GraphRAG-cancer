@@ -13,6 +13,7 @@ from .llm_metrics import LLMUsage
 from .query_types import QueryIntent, QueryType, normalize_query_type
 from .strategies.structural import answer_structural
 from .strategies.biomarker_rag import answer_biomarker_rag
+from .strategies.exploratory import answer_exploratory
 
 LOG_PATH = Path("logs/query_runs.jsonl")
 
@@ -121,13 +122,15 @@ def answer_question(
     t_class_end = time.perf_counter()
     classification_seconds = t_class_end - t_class_start
 
+    intent.setdefault("raw_question", question)
+
     query_type = normalize_query_type(intent["type"])
     backend = ""
     backend_usage: Optional[LLMUsage] = None
 
     # ---- Backend phase ----
     t_backend_start = time.perf_counter()
-
+    
     if query_type is QueryType.STRUCTURAL:
         backend = "STRUCTURAL"
         answer = answer_structural(intent)
@@ -139,9 +142,15 @@ def answer_question(
         # GraphRAG returns both answer text and real LLMUsage
         answer, backend_usage = answer_biomarker_rag(question, top_k=top_k)
 
+    elif query_type is QueryType.EXPLORATORY:
+        backend = "EXPLORATORY"
+        # Exploratory backend: graph neighborhood + one LLM call
+        answer, backend_usage = answer_exploratory(intent)
+        # backend_usage is currently None (rag.generate_answer doesn't expose usage yet)
+
     else:
+        # GLOBAL, UNKNOWN, or anything not yet explicitly supported → fallback to GraphRAG
         backend = f"GRAPH_RAG_FALLBACK_{query_type.value}"
-        # Still get usage from the GraphRAG backend
         fallback_answer, backend_usage = answer_biomarker_rag(question, top_k=top_k)
         answer = (
             f"[Routing note] Query type {query_type.value} is not yet handled explicitly. "
