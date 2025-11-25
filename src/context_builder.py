@@ -1038,3 +1038,197 @@ def format_hybrid_context_for_exploratory(context: HybridContext) -> str:
         lines.append("")
 
     return "\n".join(lines).strip()
+
+
+# ---------------------------------------------------------------------------
+# GRAPH-RAG context builder (retrieved docs + graph evidence)
+# ---------------------------------------------------------------------------
+
+from typing import Sequence  # already imported at top, keep if present
+
+
+def build_graph_rag_context_from_docs(
+    question: str,
+    ranked_docs: Sequence[Tuple[Dict[str, Any], float]],
+    *,
+    graph_context_text: Optional[str] = None,
+    max_docs: int = 6,
+    max_doc_chars: int = 1200,
+    max_graph_chars: int = 12000,
+) -> Tuple[HybridContext, Dict[str, Any]]:
+    """
+    Build a HybridContext for GraphRAG-style answers.
+
+    Inputs:
+      - question: original user question.
+      - ranked_docs: list of (doc, similarity) pairs from the embedding search.
+      - graph_context_text: optional preformatted graph/CIViC context.
+      - max_docs: maximum number of docs to include.
+      - max_doc_chars: per-doc body truncation.
+      - max_graph_chars: truncation for the graph evidence block.
+
+    The idea is generic:
+      - Each retrieved doc becomes a DOCUMENT CONTEXT chunk.
+      - We extract entity_type / entity_key when available, otherwise fall back
+        to biomarker-specific metadata or document id.
+      - Graph evidence (CIViC / KG) is a separate chunk.
+    """
+    debug: Dict[str, Any] = {
+        "status": "ok",
+        "num_docs_total": len(ranked_docs),
+    }
+
+    docs_used = list(ranked_docs[:max_docs])
+    chunks: List[ContextChunk] = []
+    focus_entities: List[ContextEntityRef] = []
+
+    seen_entities: Set[Tuple[str, str]] = set()
+
+    for rank, (doc, score) in enumerate(docs_used, start=1):
+        meta = doc.get("metadata") or {}
+        doc_id = doc.get("id")
+
+        # Generic entity info: prefer entity_type/entity_key from entity docs,
+        # otherwise fall back to biomarker-specific metadata, then id.
+        entity_type = (
+            meta.get("entity_type")
+            or meta.get("biomarker_type")
+            or "Entity"
+        )
+        entity_key = (
+            meta.get("entity_key")
+            or meta.get("biomarker")
+            or meta.get("biomarker_name")
+            or meta.get("name")
+            or doc_id
+            or f"doc_{rank}"
+        )
+
+        # Build / dedupe entity refs
+        ent_key = (str(entity_type), str(entity_key))
+        if ent_key not in seen_entities:
+            seen_entities.add(ent_key)
+            focus_entities.append(
+                ContextEntityRef(
+                    entity_type=str(entity_type),
+                    entity_key=str(entity_key),
+                    entity_id=doc_id,
+                    labels=None,
+                    extra={"source": meta.get("source")},
+                )
+            )
+
+        # Truncate text if needed
+        text = (doc.get("text") or "").strip()
+        if max_doc_chars and len(text) > max_doc_chars:
+            body_text = text[: max_doc_chars - 3].rstrip() + "..."
+        else:
+            body_text = text
+
+        # Small metadata summary (generic, but understands cancer_types/drugs)
+        header_lines: List[str] = []
+        header_lines.append(f"Rank: {rank}  (similarity={score:.3f})")
+        header_lines.append(f"Entity: {entity_type} {entity_key}")
+
+        cancer_types = meta.get("cancer_types") or []
+        drugs = meta.get("drugs") or []
+        if cancer_types:
+            header_lines.append("Cancer types: " + ", ".join(cancer_types[:5]))
+        if drugs:
+            header_lines.append("Drugs / therapies: " + ", ".join(drugs[:5]))
+
+        body = "\n".join(header_lines + ["", body_text])
+
+        chunks.append(
+            ContextChunk(
+                id=doc_id,
+                title=f"Retrieved document {rank}: {entity_type} {entity_key}",
+                body=body,
+                source=CONTEXT_SOURCE_DOC_SUMMARY,
+                score=score,
+                metadata={
+                    "entity_type": entity_type,
+                    "entity_key": entity_key,
+                    "rank": rank,
+                },
+            )
+        )
+
+    # Optional graph evidence chunk
+    if graph_context_text:
+        graph_text = graph_context_text.strip()
+        if graph_text:
+            if max_graph_chars and len(graph_text) > max_graph_chars:
+                graph_text = graph_text[: max_graph_chars - 3].rstrip() + "..."
+            chunks.append(
+                ContextChunk(
+                    id=None,
+                    title="Graph and CIViC-derived context",
+                    body=graph_text,
+                    source=CONTEXT_SOURCE_GRAPH_EVIDENCE,
+                )
+            )
+
+    debug["num_docs_used"] = len(docs_used)
+    debug["doc_entities"] = [
+        {
+            "entity_type": ref.entity_type,
+            "entity_key": ref.entity_key,
+            "entity_id": ref.entity_id,
+        }
+        for ref in focus_entities
+    ]
+
+    context = HybridContext(
+        question=question,
+        focus_entities=focus_entities,
+        chunks=chunks,
+        debug=debug,
+    )
+    return context, debug
+
+
+def format_hybrid_context_for_graph_rag(context: HybridContext) -> str:
+    """
+    Format a HybridContext for GraphRAG-style answers.
+
+    Emphasizes:
+      - Retrieved document snippets (DOCUMENT CONTEXT).
+      - Structured graph/CIViC evidence.
+      - No patient-specific treatment recommendations.
+    """
+    lines: List[str] = []
+
+    lines.append(
+        "You are an oncology research assistant. You will answer a question "
+        "using both retrieved literature-like documents and graph-derived "
+        "evidence from a curated cancer knowledge graph."
+    )
+    lines.append(
+        "Use the document snippets and graph evidence below to provide a "
+        "grounded, educational answer. Do not provide patient-specific "
+        "treatment recommendations. If important information is missing, "
+        "state the limitations explicitly."
+    )
+    lines.append("")
+    lines.append(f"User question: {context.question}")
+    lines.append("")
+
+    for chunk in context.chunks:
+        header = _header_for_chunk(
+            chunk,
+            default_entity_label="FOCUS ENTITY",
+            default_neighbors_label="GRAPH NEIGHBORHOOD",
+            default_neighbor_card_label="RELATED ENTITY CARD",
+            default_other_label="CONTEXT",
+            default_paths_label=None,
+        )
+        lines.append(f"=== {header} ===")
+        if chunk.body:
+            lines.append(chunk.body.strip())
+        else:
+            lines.append("(no content)")
+        lines.append("")
+
+    return "\n".join(lines).strip()
+

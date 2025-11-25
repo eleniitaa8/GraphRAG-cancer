@@ -17,6 +17,10 @@ from .graph_context import (
 )
 from .rag import generate_answer_with_usage
 from .llm_metrics import LLMUsage
+from .context_builder import (
+    build_graph_rag_context_from_docs,
+    format_hybrid_context_for_graph_rag,
+)
 
 # Load .env so GEMINI_API_KEY is available for google-genai (for embeddings)
 load_dotenv()
@@ -291,8 +295,14 @@ def _extract_biomarker_names(
         name = (
             meta.get("biomarker")
             or meta.get("biomarker_name")
-            or _parse_biomarker_from_text(text)
         )
+
+        # If this is a generic entity doc, still treat Biomarker entities as biomarkers.
+        if not name and meta.get("entity_type") == "Biomarker":
+            name = meta.get("entity_key")
+
+        if not name:
+            name = _parse_biomarker_from_text(text)
 
         if name and name not in seen:
             seen.add(name)
@@ -356,21 +366,32 @@ def run_graph_rag(
         # 4) Fetch graph context from Neo4j
         graph_context_list = build_graph_context_for_biomarkers(biomarker_names)
 
-    # 5) Format contexts to text
-    docs_context_text = _format_docs_context(ranked_docs)
-    graph_context_text = format_graph_context(graph_context_list)
+    # 5) Build a HybridContext (documents + graph evidence) and format it
+    try:
+        graph_context_text = format_graph_context(graph_context_list)
 
-    # Optional: sanitize graph context (you had this commented out)
-    # graph_context_text = _strip_sources_sections(graph_context_text)
+        hybrid_context, ctx_debug = build_graph_rag_context_from_docs(
+            question=question,
+            ranked_docs=ranked_docs,
+            graph_context_text=graph_context_text,
+        )
+        context_block = format_hybrid_context_for_graph_rag(hybrid_context)
 
-    # Safety truncation to avoid very long prompts
-    MAX_SECTION_CHARS = 12000
-    if len(docs_context_text) > MAX_SECTION_CHARS:
-        docs_context_text = docs_context_text[:MAX_SECTION_CHARS] + "\n...[truncated]"
-    if len(graph_context_text) > MAX_SECTION_CHARS:
-        graph_context_text = graph_context_text[:MAX_SECTION_CHARS] + "\n...[truncated]"
+    except Exception:
+        # Fallback: legacy flat text context, in case entity docs or ContextBuilder misbehave
+        docs_context_text = _format_docs_context(ranked_docs)
+        graph_context_text = format_graph_context(graph_context_list)
 
-    context_block = docs_context_text + "\n\n" + graph_context_text
+        # Optional: sanitize graph context
+        # graph_context_text = _strip_sources_sections(graph_context_text)
+
+        MAX_SECTION_CHARS = 12000
+        if len(docs_context_text) > MAX_SECTION_CHARS:
+            docs_context_text = docs_context_text[:MAX_SECTION_CHARS] + "\n...[truncated]"
+        if len(graph_context_text) > MAX_SECTION_CHARS:
+            graph_context_text = graph_context_text[:MAX_SECTION_CHARS] + "\n...[truncated]"
+
+        context_block = docs_context_text + "\n\n" + graph_context_text
 
     # 6) Call Gemini text model using the shared helper for consistent usage tracking
     answer_text, response, usage = generate_answer_with_usage(

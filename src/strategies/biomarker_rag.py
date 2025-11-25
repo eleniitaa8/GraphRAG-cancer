@@ -8,7 +8,7 @@ from ..rag_graph import run_graph_rag
 from ..llm_metrics import LLMUsage
 
 # Default location for your biomarker embeddings
-DEFAULT_EMBEDDINGS_PATH = "data/exports/biomarker_embeddings.jsonl"
+DEFAULT_EMBEDDINGS_PATH = "data/exports/entity_embeddings.jsonl"
 
 # Optional env-based defaults for the GraphRAG LLM
 DEFAULT_GRAPH_RAG_MODEL = os.getenv("GRAPH_RAG_MODEL", "gemini-2.5-flash")
