@@ -12,6 +12,10 @@ from ..db import get_driver
 from ..graph_context import build_graph_context_for_biomarkers, format_graph_context
 from ..rag import generate_answer_with_usage
 from ..llm_metrics import LLMUsage
+from ..context_builder import (
+    build_relational_context_from_paths,
+    format_hybrid_context_for_relational,
+)
 
 
 KIND_TO_LABEL = {
@@ -781,13 +785,33 @@ def run_relational_backend(
         )
         return no_paths_text, 0, None, None
 
-    # ---------- 1) Graph-structure context from paths ---------- #
-    path_context_block = _summarize_paths(
-        roles,
-        paths,
-        strategy_enum,
-        max_hops,
-    )
+    # ---------- 1) Graph-structure context from paths via ContextBuilder ---------- #
+    roles_info: Dict[str, Any] = {
+        "origins": [{"kind": e.kind, "name": e.name} for e in roles.origins],
+        "targets": [{"kind": e.kind, "name": e.name} for e in roles.targets],
+        "strategy": strategy_enum.value,
+        "max_hops": max_hops,
+    }
+
+    try:
+        hybrid_context, ctx_debug = build_relational_context_from_paths(
+            question=question,
+            roles_info=roles_info,
+            paths=paths,
+            # Let ContextBuilder lazily load the default EntityDocIndex.
+            entity_index=None,
+        )
+        path_context_block = format_hybrid_context_for_relational(hybrid_context)
+    except Exception as e:
+        # Be robust: if ContextBuilder or the entity index fails for any reason,
+        # fall back to the legacy path summarization.
+        # (This keeps the backend usable even if entity_documents.jsonl is missing.)
+        path_context_block = _summarize_paths(
+            roles,
+            paths,
+            strategy_enum,
+            max_hops,
+        )
 
     # ---------- 2) Biomarker-centric CIViC evidence context ---------- #
     biomarker_names = _collect_biomarker_names_from_roles_and_paths(roles, paths)

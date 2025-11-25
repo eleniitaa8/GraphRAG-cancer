@@ -14,9 +14,9 @@ DEFAULT_CASES: List[Tuple[str, str, str]] = [
         "STRUCTURAL",
     ),
     (
-        "Summarize targeted therapies for BRAF V600E in melanoma.",
+        "Define BRAF in the context of oncology.",
         "LOCAL",
-        "GRAPH_RAG",
+        "LOCAL",
     ),
     (
         "What evidence links EGFR L858R to tyrosine kinase inhibitors in NSCLC?",

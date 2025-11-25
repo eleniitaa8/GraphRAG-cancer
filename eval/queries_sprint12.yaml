@@ -12,7 +12,7 @@
   expected_type: STRUCTURAL
   expected_backend: STRUCTURAL
 
-- id: local_braf_v600k_melanoma
+- id: local_melanoma
   question: "What is melanoma?"
   expected_type: LOCAL
   expected_backend: LOCAL
