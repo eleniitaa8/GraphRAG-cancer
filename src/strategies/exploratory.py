@@ -8,6 +8,10 @@ from ..db import get_driver
 from ..query_types import QueryIntent
 from ..rag import generate_answer_with_usage
 from ..llm_metrics import LLMUsage
+from ..context_builder import (
+    build_exploratory_context_from_neighborhood,
+    format_hybrid_context_for_exploratory,
+)
 
 import os
 
@@ -510,13 +514,15 @@ def answer_exploratory(
 ) -> Tuple[str, Optional[LLMUsage], Optional[str]]:
     """
     Uses Neo4j to explore a neighborhood around the focus entity and returns
-    an LLM-generated answer, along with LLMUsage metadata (currently None).
+    an LLM-generated answer, along with LLMUsage metadata.
 
     Pipeline:
       1. Choose focus entity from QueryIntent.
       2. Explore 1..max_hops hops around the focus in the graph.
-      3. Build a text representation of the neighborhood.
-      4. Call the RAG LLM wrapper with (question, graph_context_text).
+      3. Build a hybrid context (focus card + neighborhood summary) via ContextBuilder.
+         - If ContextBuilder fails (e.g. entity docs missing), fall back to the
+           legacy text formatter.
+      4. Call the RAG LLM wrapper with (question, context_block).
     """
     focus = choose_focus_entity(intent)
     if focus is None:
@@ -529,7 +535,23 @@ def answer_exploratory(
 
     question = intent.get("raw_question") or "No raw_question provided in QueryIntent."
     neighborhood = build_exploratory_neighborhood(focus, max_hops=max_hops)
-    context_block = build_exploratory_context_text(neighborhood, original_question=question)
+
+    # Build context via ContextBuilder; fall back to legacy formatter on error.
+    try:
+        hybrid_context, ctx_debug = build_exploratory_context_from_neighborhood(
+            question=question,
+            focus_entry=neighborhood.get("focus") or {},
+            neighborhood=neighborhood,
+            entity_index=None,  # let ContextBuilder lazily load the default index
+        )
+        context_block = format_hybrid_context_for_exploratory(hybrid_context)
+    except Exception:
+        # Robust fallback: if entity index or ContextBuilder misbehaves,
+        # keep the old graph-only neighborhood context.
+        context_block = build_exploratory_context_text(
+            neighborhood,
+            original_question=question,
+        )
 
     model_name, model_temp, model_max_tokens = _get_exploratory_model_config(
         model=model,
@@ -537,7 +559,6 @@ def answer_exploratory(
         max_output_tokens=max_output_tokens,
     )
 
-    # 🔹 Use the existing RAG helper: it returns just a string.
     answer_text, response, usage = generate_answer_with_usage(
         question=question,
         context_block=context_block,
@@ -567,23 +588,37 @@ if __name__ == "__main__":
 
     demo_max_hops = DEFAULT_MAX_HOPS
 
-    # 1) Build and show the graph neighborhood context
+    # 1) Build and show the graph neighborhood context via the new HybridContext flow
     focus = choose_focus_entity(demo_intent)
     if focus is None:
         print("Could not determine a focus entity from the demo intent.")
     else:
         neighborhood = build_exploratory_neighborhood(focus, max_hops=demo_max_hops)
-        context_block = build_exploratory_context_text(
-            neighborhood,
-            original_question=demo_intent.get("raw_question"),
-        )
+
+        try:
+            hybrid_context, _ = build_exploratory_context_from_neighborhood(
+                question=demo_intent.get("raw_question") or "",
+                focus_entry=neighborhood.get("focus") or {},
+                neighborhood=neighborhood,
+            )
+            context_block = format_hybrid_context_for_exploratory(hybrid_context)
+        except Exception:
+            # Fallback to legacy formatter if something goes wrong
+            context_block = build_exploratory_context_text(
+                neighborhood,
+                original_question=demo_intent.get("raw_question"),
+            )
 
         print("===== GRAPH CONTEXT SENT TO LLM =====")
         print(context_block)
         print("===== END GRAPH CONTEXT =====\n")
 
         # 2) Call the exploratory backend (which will call the LLM with the same hop radius)
-        answer, usage, _ctx = answer_exploratory(demo_intent, max_hops=demo_max_hops)
+        answer, usage, _ctx = answer_exploratory(
+            demo_intent,
+            max_hops=demo_max_hops,
+            return_context=True,
+        )
         print("=== LLM exploratory answer ===")
         print(answer)
         if usage:
