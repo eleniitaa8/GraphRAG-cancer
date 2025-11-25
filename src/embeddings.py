@@ -142,20 +142,24 @@ def write_embeddings(embeddings: List[Dict[str, Any]], output_path: str) -> None
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
-            "Embed biomarker RAG documents using Gemini and write them to JSONL."
+            "Embed RAG documents (e.g. biomarkers or generic entity cards) using Gemini and write them to JSONL."
         )
     )
     parser.add_argument(
         "--input",
         required=True,
-        help="Path to input JSONL with biomarker documents "
-        "(e.g. data/exports/biomarker_documents.jsonl)",
+        help=(
+            "Path to input JSONL with documents "
+            "(e.g. data/exports/biomarker_documents.jsonl or data/exports/entity_documents.jsonl)"
+        ),
     )
     parser.add_argument(
         "--output",
         required=True,
-        help="Path to output JSONL with embeddings "
-        "(e.g. data/exports/biomarker_embeddings.jsonl)",
+        help=(
+            "Path to output JSONL with embeddings "
+            "(e.g. data/exports/biomarker_embeddings.jsonl or data/exports/entity_embeddings.jsonl)"
+        ),
     )
     parser.add_argument(
         "--model",

@@ -5,3 +5,5 @@ tqdm
 google-genai
 numpy
 pyyaml
+pytest
+pandas
