@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional, Tuple
 from .intent_classifier import classify_question_with_usage
 from .query_types import QueryType, normalize_query_type
 from .strategies.structural import answer_structural
+from .strategies.local import answer_local
 from .strategies.biomarker_rag import DEFAULT_EMBEDDINGS_PATH
 from .rag_graph import run_graph_rag
 from .strategies.exploratory import answer_exploratory
@@ -42,7 +43,7 @@ def _decide_backend(question: str, intent: Dict[str, Any], relational_strategy: 
     if qtype == QueryType.STRUCTURAL:
         backend = "STRUCTURAL"
     elif qtype == QueryType.LOCAL:
-        backend = "GRAPH_RAG"
+        backend = "LOCAL"
     elif qtype == QueryType.RELATIONAL:
         backend = "RELATIONAL"
     elif qtype == QueryType.EXPLORATORY:
@@ -86,6 +87,11 @@ def run_demo(question: str, *, expected_type: Optional[str], expected_backend: O
     if backend == "STRUCTURAL":
         t0 = time.perf_counter()
         answer_text = answer_structural(intent)
+        backend_time = time.perf_counter() - t0
+
+    elif backend == "LOCAL":
+        t0 = time.perf_counter()
+        answer_text, backend_usage = answer_local(intent)
         backend_time = time.perf_counter() - t0
 
     elif backend == "GRAPH_RAG" or backend.startswith("GRAPH_RAG_FALLBACK"):
