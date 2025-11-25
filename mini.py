@@ -1,25 +1,21 @@
+from src.entity_index import load_entity_index
+from src.context_builder import build_local_entity_context, format_hybrid_context_for_local
 from src.query_types import QueryIntent
-from src.strategies.relational import answer_relational
 
-# Simulate a typical relational question
+index = load_entity_index("data/exports/entity_documents.jsonl")
+
 intent: QueryIntent = {
-    "type": "RELATIONAL",
+    "type": "LOCAL",
+    "raw_question": "What is BRAF V600E?",
     "entities": {
-        "gene": ["EGFR"],
-        "biomarker": ["EGFR L858R"],
-        "drug": ["osimertinib"],
-        "cancer_type": ["NSCLC"],
+        "gene": ["BRAF"],
+        "variant": ["V600E"],
+        "biomarker": ["BRAF V600E"],
+        "cancer_type": ["melanoma"],
     },
-    "raw_question": "What evidence links EGFR L858R to osimertinib in NSCLC?",
 }
 
-print("=== shortest_path ===")
-print(answer_relational(intent, strategy="shortest_path", max_hops=4, max_paths=10))
-print()
-
-print("=== k_hop_paths ===")
-print(answer_relational(intent, strategy="k_hop_paths", max_hops=4, max_paths=10))
-print()
-
-print("=== neighborhood ===")
-print(answer_relational(intent, strategy="neighborhood", max_hops=4, max_paths=10))
+ctx, dbg = build_local_entity_context(intent, entity_index=index)
+print("DEBUG:", dbg)
+print("------ CONTEXT ------")
+print(format_hybrid_context_for_local(ctx))
