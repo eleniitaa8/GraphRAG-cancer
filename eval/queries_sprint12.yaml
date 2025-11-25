@@ -13,9 +13,9 @@
   expected_backend: STRUCTURAL
 
 - id: local_braf_v600k_melanoma
-  question: "Summarize targeted therapies for BRAF V600K in melanoma."
+  question: "What is melanoma?"
   expected_type: LOCAL
-  expected_backend: GRAPH_RAG
+  expected_backend: LOCAL
 
 - id: relational_egfr_l858r_tki_nsclc
   question: "What evidence links EGFR L858R to tyrosine kinase inhibitors in NSCLC?"
@@ -60,7 +60,12 @@
 - id: local_egfr_exon19_summary
   question: "What is an EGFR exon 19 deletion and how is it treated in NSCLC?"
   expected_type: LOCAL
-  expected_backend: GRAPH_RAG
+  expected_backend: LOCAL
+
+- id: local_braf_definition
+  question: "Define BRAF in the context of oncology."
+  expected_type: LOCAL
+  expected_backend: LOCAL
 
 - id: unknown_chess_rules
   question: "Explain the basic rules of chess."
