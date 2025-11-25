@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Set
 
 from .query_types import QueryIntent
 from .entity_index import EntityDocIndex, load_entity_index
@@ -17,6 +17,12 @@ CONTEXT_SOURCE_ENTITY_CARD = "entity_card"
 CONTEXT_SOURCE_NEIGHBORS_SUMMARY = "neighbors_summary"
 CONTEXT_SOURCE_NEIGHBOR_CARD = "neighbor_card"
 CONTEXT_SOURCE_OTHER = "other"
+
+# New sources for Sprint 15 (RELATIONAL / EXPLORATORY / future GraphRAG)
+CONTEXT_SOURCE_PATHS_SUMMARY = "paths_summary"
+CONTEXT_SOURCE_EXPLORATORY_NEIGHBORHOOD = "exploratory_neighborhood"
+CONTEXT_SOURCE_GRAPH_EVIDENCE = "graph_evidence"
+CONTEXT_SOURCE_DOC_SUMMARY = "doc_summary"
 
 
 @dataclass
@@ -104,6 +110,53 @@ class HybridContext:
 
 
 # ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
+
+def _ensure_entity_index(entity_index: Optional[EntityDocIndex]) -> EntityDocIndex:
+    """
+    Convenience helper: either return the provided index or lazily load
+    the default index from disk.
+
+    This keeps context builders usable from simple scripts/tests
+    without needing an explicit index, while strategies can pass a cached one.
+    """
+    if entity_index is not None:
+        return entity_index
+    return load_entity_index()
+
+
+def _header_for_chunk(
+    chunk: ContextChunk,
+    *,
+    default_entity_label: str,
+    default_neighbors_label: str,
+    default_neighbor_card_label: str,
+    default_other_label: str,
+    default_paths_label: Optional[str] = None,
+) -> str:
+    """
+    Map a ContextChunk to a human-readable section header, with
+    strategy-specific defaults for LOCAL / RELATIONAL / EXPLORATORY.
+    """
+    if chunk.source == CONTEXT_SOURCE_ENTITY_CARD:
+        return chunk.title or default_entity_label
+    if chunk.source == CONTEXT_SOURCE_NEIGHBORS_SUMMARY:
+        return chunk.title or default_neighbors_label
+    if chunk.source == CONTEXT_SOURCE_NEIGHBOR_CARD:
+        return chunk.title or default_neighbor_card_label
+    if chunk.source == CONTEXT_SOURCE_PATHS_SUMMARY:
+        return chunk.title or (default_paths_label or "PATH-BASED GRAPH SUMMARY")
+    if chunk.source == CONTEXT_SOURCE_EXPLORATORY_NEIGHBORHOOD:
+        return chunk.title or "GRAPH NEIGHBORHOOD"
+    if chunk.source == CONTEXT_SOURCE_GRAPH_EVIDENCE:
+        return chunk.title or "GRAPH EVIDENCE (CIViC / KG)"
+    if chunk.source == CONTEXT_SOURCE_DOC_SUMMARY:
+        return chunk.title or "DOCUMENT CONTEXT"
+    return chunk.title or default_other_label
+
+
+# ---------------------------------------------------------------------------
 # LOCAL context builder (entity cards + graph_neighbors)
 # ---------------------------------------------------------------------------
 
@@ -129,19 +182,6 @@ _NEIGHBOR_SECTION_TITLES: Dict[str, str] = {
 }
 
 
-def _ensure_entity_index(entity_index: Optional[EntityDocIndex]) -> EntityDocIndex:
-    """
-    Convenience helper: either return the provided index or lazily load
-    the default index from disk.
-
-    This keeps build_local_entity_context usable from simple scripts/tests
-    without needing an explicit index, while strategies can pass a cached one.
-    """
-    if entity_index is not None:
-        return entity_index
-    return load_entity_index()
-
-
 def _choose_focus_candidate(intent: QueryIntent) -> Optional[Dict[str, str]]:
     """
     Choose a focus entity candidate from the intent's entities map
@@ -160,7 +200,7 @@ def _choose_focus_candidate(intent: QueryIntent) -> Optional[Dict[str, str]]:
         values = entities.get(intent_key) or []
         if not values:
             continue
-        # For Sprint 14 we just take the first mention.
+        # For Sprint 14/Sprint 15 we just take the first mention.
         entity_key = values[0]
         if entity_key:
             return {
@@ -359,9 +399,486 @@ def build_local_entity_context(
 
 
 # ---------------------------------------------------------------------------
-# Formatting: turn HybridContext into a single string for LOCAL queries
+# RELATIONAL context builder (paths + entity cards)
 # ---------------------------------------------------------------------------
 
+# Mapping from RELATIONAL TypedEntity.kind -> entity_type used in docs/index
+_RELATIONAL_KIND_TO_ENTITY_TYPE: Dict[str, str] = {
+    "biomarker": "Biomarker",
+    "gene": "Gene",
+    "variant": "Variant",
+    "cancer_type": "CancerType",
+    "drug": "Drug",
+}
+
+
+def _primary_label_from_labels(labels: Sequence[str]) -> str:
+    labs = list(labels)
+    if not labs:
+        return "Node"
+    preferred = ["Biomarker", "Variant", "Gene", "CancerType", "Drug", "EvidenceItem", "Source"]
+    for p in preferred:
+        if p in labs:
+            return p
+    return sorted(labs)[0]
+
+
+def _node_display_name_for_paths(label: str, props: Dict[str, Any]) -> str:
+    """
+    Choose a human-readable name for a node, based on its label and properties.
+    Mirrors the heuristics used in the RELATIONAL strategy.
+    """
+    candidates: List[str] = []
+    if label == "Gene":
+        candidates = ["symbol", "name"]
+    elif label in ("Biomarker", "Variant"):
+        candidates = ["name", "symbol"]
+    elif label in ("CancerType", "Drug"):
+        candidates = ["name"]
+    elif label == "EvidenceItem":
+        candidates = ["evidence_id", "id", "civic_id", "name"]
+    elif label == "Source":
+        candidates = ["title", "name", "citation_id"]
+
+    for key in candidates:
+        val = props.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        if val is not None and not isinstance(val, (dict, list)):
+            return str(val)
+
+    for key in ["name", "symbol", "id"]:
+        val = props.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        if val is not None and not isinstance(val, (dict, list)):
+            return str(val)
+
+    return f"{label}"
+
+
+def _collect_node_names_by_label_from_paths(paths: Sequence[Any]) -> Dict[str, Set[str]]:
+    """
+    Scan all paths and collect sets of display names per label, for summary sections.
+    """
+    by_label: Dict[str, Set[str]] = {}
+    for path in paths:
+        nodes = getattr(path, "nodes", None)
+        if nodes is None:
+            continue
+        for node in nodes:
+            labels = list(getattr(node, "labels", []))
+            primary = _primary_label_from_labels(labels)
+            props = dict(node)
+            name = _node_display_name_for_paths(primary, props)
+            by_label.setdefault(primary, set()).add(name)
+    return by_label
+
+
+def _format_example_paths_for_context(
+    paths: Sequence[Any],
+    max_examples: int = 3,
+) -> List[str]:
+    """
+    Turn a few paths into human-readable strings like:
+      [Biomarker] EGFR L858R -> [EvidenceItem] CIVIC_123 -> [Drug] Osimertinib
+    """
+    lines: List[str] = []
+    for i, path in enumerate(list(paths)[:max_examples], start=1):
+        nodes = getattr(path, "nodes", None)
+        if not nodes:
+            continue
+        segments: List[str] = []
+        for node in nodes:
+            label = _primary_label_from_labels(list(getattr(node, "labels", [])))
+            props = dict(node)
+            name = _node_display_name_for_paths(label, props)
+            segments.append(f"[{label}] {name}")
+        if segments:
+            lines.append(f"{i}. " + " -> ".join(segments))
+    return lines
+
+
+def build_relational_context_from_paths(
+    question: str,
+    roles_info: Dict[str, Any],
+    paths: Sequence[Any],
+    entity_index: Optional[EntityDocIndex] = None,
+    *,
+    max_entity_cards_per_type: int = 3,
+    max_example_paths: int = 3,
+) -> Tuple[HybridContext, Dict[str, Any]]:
+    """
+    Build a HybridContext for RELATIONAL queries from a set of Neo4j paths.
+
+    Expected structure of roles_info:
+        {
+          "origins": [{"kind": "...", "name": "..."}, ...],
+          "targets": [{"kind": "...", "name": "..."}, ...],
+          "strategy": "shortest_path" | "k_hop_paths" | "neighborhood" | ...,
+          "max_hops": int,
+        }
+
+    This function:
+      - Summarizes the paths into a "paths summary" chunk.
+      - Adds entity-card chunks for key entities (when docs are available).
+      - Returns (HybridContext, debug_info).
+    """
+    index = _ensure_entity_index(entity_index)
+    paths_list = list(paths or [])
+
+    origins_info: List[Dict[str, Any]] = list(roles_info.get("origins") or [])
+    targets_info: List[Dict[str, Any]] = list(roles_info.get("targets") or [])
+
+    strategy = roles_info.get("strategy") or "shortest_path"
+    max_hops = roles_info.get("max_hops")
+
+    origin_desc = ", ".join(
+        f"{o.get('kind', '?')}='{o.get('name', '')}'" for o in origins_info
+    ) or "None"
+    target_desc = ", ".join(
+        f"{t.get('kind', '?')}='{t.get('name', '')}'" for t in targets_info
+    ) or "None"
+
+    by_label = _collect_node_names_by_label_from_paths(paths_list)
+    label_counts = {label: len(names) for label, names in by_label.items()}
+
+    debug: Dict[str, Any] = {
+        "status": "ok",
+        "num_paths": len(paths_list),
+        "roles": {
+            "origins": origins_info,
+            "targets": targets_info,
+        },
+        "strategy": strategy,
+        "max_hops": max_hops,
+        "label_counts": label_counts,
+    }
+
+    # ---- Build path summary chunk (text) ---- #
+    lines: List[str] = []
+    lines.append("Relational graph explanation (path-based backend)")
+    lines.append("")
+    lines.append(f"- Strategy used: {strategy}")
+    if max_hops is not None:
+        lines.append(f"- Max hops:     {max_hops}")
+    lines.append(f"- Paths found:  {len(paths_list)}")
+    lines.append(f"- Origins:      {origin_desc}")
+    lines.append(f"- Targets:      {target_desc or 'None (discovery mode)'}")
+    lines.append("")
+
+    def _section(title: str, label: str) -> None:
+        vals = sorted(by_label.get(label, []))
+        if vals:
+            lines.append(f"**{title} ({len(vals)})**")
+            for v in vals:
+                lines.append(f"- {v}")
+            lines.append("")
+
+    _section("Biomarkers", "Biomarker")
+    _section("Genes", "Gene")
+    _section("Variants", "Variant")
+    _section("Cancer types", "CancerType")
+    _section("Drugs", "Drug")
+
+    evid = sorted(by_label.get("EvidenceItem", []))
+    if evid:
+        lines.append(f"**Evidence items ({len(evid)})**")
+        for e in evid:
+            lines.append(f"- {e}")
+        lines.append("")
+
+    sources = sorted(by_label.get("Source", []))
+    if sources:
+        lines.append(f"**Sources ({len(sources)})**")
+        for s in sources:
+            lines.append(f"- {s}")
+        lines.append("")
+
+    example_paths = _format_example_paths_for_context(paths_list, max_examples=max_example_paths)
+    if example_paths:
+        lines.append("**Example graph paths**")
+        for line in example_paths:
+            lines.append(f"- {line}")
+        lines.append("")
+
+    lines.append(
+        "Note: this section describes the raw graph structure only; "
+        "the final user-facing answer should summarize key relationships "
+        "and evidence in plain language."
+    )
+
+    path_summary_chunk = ContextChunk(
+        id=None,
+        title="Path-based graph summary",
+        body="\n".join(lines),
+        source=CONTEXT_SOURCE_PATHS_SUMMARY,
+        metadata={
+            "strategy": strategy,
+            "max_hops": max_hops,
+            "num_paths": len(paths_list),
+        },
+    )
+
+    chunks: List[ContextChunk] = [path_summary_chunk]
+    focus_entities: List[ContextEntityRef] = []
+
+    # ---- Add entity cards for origins/targets (when entity docs are available) ---- #
+    used_doc_ids: Set[str] = set()
+    label_card_counts: Dict[str, int] = {}
+
+    def _add_doc_as_card(doc: Dict[str, Any]) -> None:
+        doc_id = doc.get("id")
+        if doc_id and doc_id in used_doc_ids:
+            return
+        metadata = doc.get("metadata") or {}
+        entity_type = metadata.get("entity_type") or "Entity"
+        # Enforce per-type limit
+        count = label_card_counts.get(entity_type, 0)
+        if count >= max_entity_cards_per_type:
+            return
+        chunks.append(_build_focus_card_chunk(doc))
+        used_doc_ids.add(doc_id)
+        label_card_counts[entity_type] = count + 1
+
+    # Origins and targets (these become focus_entities when possible)
+    for group in (origins_info, targets_info):
+        for item in group:
+            kind = (item.get("kind") or "").lower()
+            name = item.get("name") or ""
+            entity_type = _RELATIONAL_KIND_TO_ENTITY_TYPE.get(kind)
+            if not entity_type or not name:
+                continue
+            doc = index.get_by_entity(entity_type, name)
+            if not doc:
+                continue
+            ref = _build_focus_entity_ref(doc)
+            # Avoid duplicates by entity_id
+            if all(ref.entity_id != existing.entity_id for existing in focus_entities):
+                focus_entities.append(ref)
+            _add_doc_as_card(doc)
+
+    debug["entity_cards"] = [
+        {
+            "entity_type": ref.entity_type,
+            "entity_key": ref.entity_key,
+            "entity_id": ref.entity_id,
+        }
+        for ref in focus_entities
+    ]
+
+    context = HybridContext(
+        question=question,
+        focus_entities=focus_entities,
+        chunks=chunks,
+        debug=debug,
+    )
+    return context, debug
+
+
+# ---------------------------------------------------------------------------
+# EXPLORATORY context builder (focus + neighborhood)
+# ---------------------------------------------------------------------------
+
+def _format_neighbor_list_section(
+    title: str,
+    entries: List[Dict[str, Any]],
+) -> List[str]:
+    if not entries:
+        return []
+    lines: List[str] = []
+    lines.append(title)
+    lines.append("-" * len(title))
+    for e in entries:
+        name = e.get("name") or "<unnamed>"
+        id_ = e.get("id")
+        if id_:
+            lines.append(f"- {name} (ID: {id_})")
+        else:
+            lines.append(f"- {name}")
+    lines.append("")
+    return lines
+
+
+def _format_evidence_items_section_for_exploratory(
+    evidence_items: List[Dict[str, Any]],
+    max_examples: int = 3,
+) -> List[str]:
+    if not evidence_items:
+        return []
+    lines: List[str] = []
+    title = "Evidence items in neighborhood"
+    lines.append(title)
+    lines.append("-" * len(title))
+    total = len(evidence_items)
+    lines.append(f"- Total evidence items: {total}")
+    examples = evidence_items[:max_examples]
+    if examples:
+        lines.append("")
+        lines.append(f"Example evidence ({min(max_examples, total)}):")
+        for e in examples:
+            eid = e.get("id")
+            props = e.get("props", {}) or {}
+            statement = e.get("summary") or props.get("statement") or "<no summary>"
+            if eid:
+                lines.append(f"- [{eid}] {statement}")
+            else:
+                lines.append(f"- {statement}")
+    lines.append("")
+    return lines
+
+
+def build_exploratory_context_from_neighborhood(
+    question: str,
+    focus_entry: Dict[str, Any],
+    neighborhood: Dict[str, Any],
+    entity_index: Optional[EntityDocIndex] = None,
+    *,
+    max_entity_cards_per_type: int = 2,  # reserved for future use
+) -> Tuple[HybridContext, Dict[str, Any]]:
+    """
+    Build a HybridContext for EXPLORATORY queries from a precomputed neighborhood.
+
+    Inputs:
+      - question: original user question.
+      - focus_entry: neighborhood["focus"] from exploratory backend.
+      - neighborhood: dict with keys "genes", "variants", "biomarkers",
+        "cancer_types", "drugs", "evidence_items", "sources".
+      - entity_index: optional EntityDocIndex for pulling a focus entity card.
+
+    For now this:
+      - Builds a focus entity ref and (doc-backed or synthetic) focus card chunk.
+      - Builds a neighborhood summary chunk listing neighbors by type.
+    """
+    index = _ensure_entity_index(entity_index)
+
+    focus_label = focus_entry.get("label") or "Entity"
+    focus_name = focus_entry.get("name") or "<unknown>"
+    focus_id = focus_entry.get("id")
+    focus_props = focus_entry.get("props") or {}
+    focus_warning = focus_entry.get("warning")
+
+    # Focus entity ref (even if we don't have a doc)
+    focus_ref = ContextEntityRef(
+        entity_type=str(focus_label),
+        entity_key=str(focus_name),
+        entity_id=str(focus_id) if focus_id is not None else None,
+        labels=focus_entry.get("labels"),
+        extra={"props": focus_props},
+    )
+
+    # Try to get an entity card from the index
+    doc = index.get_by_entity(focus_label, focus_name)
+    if doc:
+        focus_chunk = _build_focus_card_chunk(doc)
+        focus_chunk.title = f"Focus entity card: {focus_label} {focus_name}".strip()
+    else:
+        # Synthetic focus description
+        lines: List[str] = []
+        lines.append(f"{focus_label}: {focus_name}")
+        if focus_warning:
+            lines.append("")
+            lines.append(focus_warning)
+        summary = focus_entry.get("summary")
+        if summary:
+            lines.append("")
+            lines.append(summary)
+        if focus_props:
+            lines.append("")
+            lines.append("Key properties:")
+            for k in sorted(focus_props.keys()):
+                v = focus_props[k]
+                if v is None:
+                    continue
+                lines.append(f"- {k}: {v}")
+        focus_chunk = ContextChunk(
+            id=None,
+            title=f"Focus entity: {focus_label} {focus_name}".strip(),
+            body="\n".join(lines),
+            source=CONTEXT_SOURCE_ENTITY_CARD,
+            metadata={"synthetic": True},
+        )
+
+    # Neighborhood summary
+    n_genes = neighborhood.get("genes") or []
+    n_variants = neighborhood.get("variants") or []
+    n_biomarkers = neighborhood.get("biomarkers") or []
+    n_cancer_types = neighborhood.get("cancer_types") or []
+    n_drugs = neighborhood.get("drugs") or []
+    n_evidence = neighborhood.get("evidence_items") or []
+    n_sources = neighborhood.get("sources") or []
+
+    lines_nb: List[str] = []
+    lines_nb.append("Graph neighborhood around the focus entity.")
+    lines_nb.append("")
+    lines_nb.extend(_format_neighbor_list_section("Related genes", n_genes))
+    lines_nb.extend(_format_neighbor_list_section("Related variants", n_variants))
+    lines_nb.extend(_format_neighbor_list_section("Related biomarkers", n_biomarkers))
+    lines_nb.extend(_format_neighbor_list_section("Related cancer types", n_cancer_types))
+    lines_nb.extend(_format_neighbor_list_section("Related drugs", n_drugs))
+    lines_nb.extend(_format_evidence_items_section_for_exploratory(n_evidence))
+    lines_nb.extend(_format_neighbor_list_section("Sources", n_sources))
+
+    has_neighbors = any(
+        neighborhood.get(key)
+        for key in [
+            "genes",
+            "variants",
+            "biomarkers",
+            "cancer_types",
+            "drugs",
+            "evidence_items",
+            "sources",
+        ]
+    )
+    if not has_neighbors:
+        lines_nb.append(
+            "No additional neighbors (genes, variants, biomarkers, cancer types, "
+            "drugs, evidence, sources) were found within the given hop radius of "
+            "the focus entity in the current graph."
+        )
+
+    neighborhood_chunk = ContextChunk(
+        id=None,
+        title="Exploratory graph neighborhood",
+        body="\n".join(lines_nb),
+        source=CONTEXT_SOURCE_EXPLORATORY_NEIGHBORHOOD,
+        metadata={
+            "counts": {
+                "genes": len(n_genes),
+                "variants": len(n_variants),
+                "biomarkers": len(n_biomarkers),
+                "cancer_types": len(n_cancer_types),
+                "drugs": len(n_drugs),
+                "evidence_items": len(n_evidence),
+                "sources": len(n_sources),
+            }
+        },
+    )
+
+    debug: Dict[str, Any] = {
+        "status": "ok",
+        "focus": {
+            "label": focus_label,
+            "name": focus_name,
+            "id": focus_id,
+            "warning": focus_warning,
+        },
+        "neighbor_counts": neighborhood_chunk.metadata.get("counts", {}),
+    }
+
+    context = HybridContext(
+        question=question,
+        focus_entities=[focus_ref],
+        chunks=[focus_chunk, neighborhood_chunk],
+        debug=debug,
+    )
+    return context, debug
+
+
+# ---------------------------------------------------------------------------
+# Formatting: turn HybridContext into strings for different backends
+# ---------------------------------------------------------------------------
 
 def format_hybrid_context_for_local(context: HybridContext) -> str:
     """
@@ -408,15 +925,111 @@ def format_hybrid_context_for_local(context: HybridContext) -> str:
 
     # Render chunks with section headers based on source.
     for chunk in context.chunks:
-        if chunk.source == CONTEXT_SOURCE_ENTITY_CARD:
-            header = chunk.title or "FOCUS ENTITY"
-        elif chunk.source == CONTEXT_SOURCE_NEIGHBORS_SUMMARY:
-            header = chunk.title or "RELATED ENTITIES (GRAPH)"
-        elif chunk.source == CONTEXT_SOURCE_NEIGHBOR_CARD:
-            header = chunk.title or "NEIGHBOR ENTITY"
+        header = _header_for_chunk(
+            chunk,
+            default_entity_label="FOCUS ENTITY",
+            default_neighbors_label="RELATED ENTITIES (GRAPH)",
+            default_neighbor_card_label="NEIGHBOR ENTITY",
+            default_other_label="CONTEXT",
+            default_paths_label=None,
+        )
+        lines.append(f"=== {header} ===")
+        if chunk.body:
+            lines.append(chunk.body.strip())
         else:
-            header = chunk.title or "CONTEXT"
+            lines.append("(no content)")
+        lines.append("")
 
+    return "\n".join(lines).strip()
+
+
+def format_hybrid_context_for_relational(context: HybridContext) -> str:
+    """
+    Turn a HybridContext into a context string for RELATIONAL (path-based)
+    queries.
+
+    Emphasizes:
+      - How entities are connected in the graph.
+      - Biomarkers, genes, variants, cancer types, drugs involved.
+      - Evidence and sources where available.
+    """
+    lines: List[str] = []
+
+    lines.append(
+        "You are an oncology research assistant. You will answer a RELATIONAL "
+        "question about how specific biomarkers, genes, variants, cancer types, "
+        "and drugs are connected in a curated knowledge graph."
+    )
+    lines.append(
+        "Use the path-based graph summary and any entity cards below to explain "
+        "the biological and clinical relationships. Summarize the structure and "
+        "evidence in clear, non-technical language when possible."
+    )
+    lines.append(
+        "Do not provide patient-specific treatment recommendations. If the "
+        "available graph paths or evidence are limited, state these limitations."
+    )
+    lines.append("")
+    lines.append(f"User question: {context.question}")
+    lines.append("")
+
+    for chunk in context.chunks:
+        header = _header_for_chunk(
+            chunk,
+            default_entity_label="ENTITY CARD",
+            default_neighbors_label="GRAPH NEIGHBORHOOD",
+            default_neighbor_card_label="RELATED ENTITY CARD",
+            default_other_label="CONTEXT",
+            default_paths_label="PATH-BASED GRAPH SUMMARY",
+        )
+        lines.append(f"=== {header} ===")
+        if chunk.body:
+            lines.append(chunk.body.strip())
+        else:
+            lines.append("(no content)")
+        lines.append("")
+
+    return "\n".join(lines).strip()
+
+
+def format_hybrid_context_for_exploratory(context: HybridContext) -> str:
+    """
+    Turn a HybridContext into a context string for EXPLORATORY queries.
+
+    Emphasizes:
+      - Exploration / discovery of the neighborhood around a focus entity.
+      - Patterns across related genes, variants, biomarkers, cancer types, drugs.
+      - High-level, descriptive summaries rather than strict yes/no answers.
+    """
+    lines: List[str] = []
+
+    lines.append(
+        "You are an oncology research assistant. You will answer an EXPLORATORY "
+        "question about the neighborhood of a focus entity in a cancer-focused "
+        "knowledge graph."
+    )
+    lines.append(
+        "Use the focus entity card and the graph neighborhood summary below to "
+        "describe which genes, variants, biomarkers, cancer types, drugs, "
+        "evidence items, and sources are connected."
+    )
+    lines.append(
+        "Highlight interesting patterns and clusters, but do not provide "
+        "treatment recommendations or patient-specific advice."
+    )
+    lines.append("")
+    lines.append(f"User question: {context.question}")
+    lines.append("")
+
+    for chunk in context.chunks:
+        header = _header_for_chunk(
+            chunk,
+            default_entity_label="FOCUS ENTITY",
+            default_neighbors_label="GRAPH NEIGHBORHOOD",
+            default_neighbor_card_label="RELATED ENTITY CARD",
+            default_other_label="CONTEXT",
+            default_paths_label=None,
+        )
         lines.append(f"=== {header} ===")
         if chunk.body:
             lines.append(chunk.body.strip())
