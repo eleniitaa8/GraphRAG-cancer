@@ -16,6 +16,7 @@ from .strategies.structural import answer_structural
 from .strategies.biomarker_rag import answer_biomarker_rag
 from .strategies.exploratory import answer_exploratory
 from .strategies.relational import run_relational_backend
+from .strategies.local import answer_local
 
 # Relational backend configuration
 RELATIONAL_STRATEGY = os.getenv("RELATIONAL_STRATEGY", "shortest_path")
@@ -158,9 +159,12 @@ def answer_question(
         backend_usage = None
 
     elif query_type == QueryType.LOCAL:
-        backend = "GRAPH_RAG"
+        backend = "LOCAL"
         t0_backend = time.time()
-        answer, backend_usage = answer_biomarker_rag(question, top_k)
+        answer, backend_usage = answer_local(
+            intent,
+            top_k=top_k,
+        )
         backend_seconds = time.time() - t0_backend
 
     elif query_type == QueryType.RELATIONAL:
